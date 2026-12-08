@@ -1,0 +1,64 @@
+package main
+
+import (
+	"log"
+	"net/http"
+	"time"
+)
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
+	log.SetPrefix("[sso] ")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+
+	store, err := NewStore(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("store: %v", err)
+	}
+
+	signer, err := NewSigner(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("signer: %v", err)
+	}
+
+	gw := NewGateway(cfg, store, signer)
+
+	log.Printf("listen        %s", cfg.ListenAddr)
+	log.Printf("upstream      %s", cfg.Upstream)
+	log.Printf("public url    %s", cfg.PublicBaseURL)
+	log.Printf("internal url  %s", cfg.InternalBaseURL)
+	log.Printf("client id     %s", cfg.ClientID)
+	log.Printf("dingtalk app  %s", maskSecret(cfg.DingTalkAppKey))
+	log.Printf("sync profile  %v", cfg.SyncProfile)
+	log.Printf("email key     %s", cfg.EmailStrategy)
+	log.Printf("hide form     %v", cfg.HidePasswordForm)
+	log.Printf("login guard   %v", len(cfg.LocalLoginAllowlist) > 0)
+	if cfg.MockUser != "" {
+		log.Printf("MOCK MODE     every login resolves to %s", cfg.MockUser)
+	}
+
+	server := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           gw.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	log.Printf("ready on %s", cfg.PublicBaseURL)
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("serve: %v", err)
+	}
+}
+
+func maskSecret(s string) string {
+	if len(s) <= 8 {
+		if s == "" {
+			return "(unset)"
+		}
+		return "****"
+	}
+	return s[:6] + "..." + s[len(s)-4:]
+}
