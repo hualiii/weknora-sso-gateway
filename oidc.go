@@ -305,16 +305,38 @@ func (g *Gateway) redirectWithError(w http.ResponseWriter, r *http.Request, stat
 	http.Redirect(w, r, target.String(), http.StatusFound)
 }
 
+// redirectAllowed decides whether the redirect_uri WeKnora handed us may be
+// used. WeKnora derives its own callback from the URL the browser is on, and
+// after login the browser lands back on the native frontend (port 80), not on
+// the gateway (:8081). So the check compares hosts only and ignores the port —
+// anything on the same host is our own WeKnora instance.
+// ALLOWED_REDIRECT_HOSTS, when set, replaces the host with an explicit list;
+// a "*." prefix permits subdomains.
 func (g *Gateway) redirectAllowed(raw string) bool {
 	if raw == "" {
 		return false
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Hostname() == "" {
 		return false
 	}
-	origin := parsed.Scheme + "://" + parsed.Host
-	return strings.HasPrefix(origin, g.cfg.AllowedRedirectPrefix)
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+
+	host := strings.ToLower(parsed.Hostname())
+	for _, allowed := range g.cfg.AllowedRedirectHosts {
+		if strings.HasPrefix(allowed, "*.") {
+			if strings.HasSuffix(host, allowed[1:]) || host == allowed[2:] {
+				return true
+			}
+			continue
+		}
+		if host == allowed {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeIdent(s string) string {

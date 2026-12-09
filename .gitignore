@@ -1,0 +1,15 @@
+# 二进制产物
+/gw
+/weknora-sso-gateway
+
+# 运行时状态：签名私钥、state 密钥、unionId→邮箱绑定
+/data/
+
+# 各环境配置（含钉钉 AppSecret 与 OIDC client secret）。
+# 项目里只保留 .env.example，真实配置各自本地维护。
+.env.*
+!.env.example
+
+# 项目元数据
+.workbuddy-ai/
+docker-compose.gateway.yml

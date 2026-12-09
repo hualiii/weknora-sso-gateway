@@ -130,6 +130,10 @@ func (w *injectWriter) WriteHeader(code int) {
 	w.status = code
 	if strings.Contains(w.Header().Get("Content-Type"), "text/html") {
 		w.buffering = true
+		// The injected <style> changes the body length, so the upstream
+		// Content-Length must go. Without this the browser truncates the
+		// page at the original byte count.
+		w.Header().Del("Content-Length")
 		return
 	}
 	w.ResponseWriter.WriteHeader(code)
@@ -159,6 +163,10 @@ func (w *injectWriter) finish() {
 	if idx := strings.LastIndex(body, "</head>"); idx >= 0 {
 		body = body[:idx] + hideLoginCSS + body[idx:]
 	}
+	// The upstream's Content-Length only lands in the header map once the
+	// reverse proxy copies the response headers, which may happen after
+	// WriteHeader. Strip it again right before committing, otherwise the
+	// browser truncates the page at the upstream's original byte count.
 	w.Header().Del("Content-Length")
 	w.ResponseWriter.WriteHeader(w.status)
 	_, _ = w.ResponseWriter.Write([]byte(body))

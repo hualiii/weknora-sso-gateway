@@ -27,6 +27,7 @@ func main() {
 
 	gw := NewGateway(cfg, store, signer)
 
+	log.Printf("env           %s", cfg.Env)
 	log.Printf("listen        %s", cfg.ListenAddr)
 	log.Printf("upstream      %s", cfg.Upstream)
 	log.Printf("public url    %s", cfg.PublicBaseURL)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -10,12 +11,18 @@ import (
 // Config holds every knob the gateway needs. Everything is environment driven
 // so the binary can be deployed without a config file.
 type Config struct {
-	// ListenAddr is the address the gateway binds to. This is the only port
-	// users ever touch.
+	// Env is the environment name this process was started with (local, dev,
+	// test, or whatever ENV says). Only used for logging and to pick the
+	// default data directory, never for behaviour.
+	Env string
+
+	// ListenAddr is the address the gateway binds to. Keep it off WeKnora's
+	// own ports (80 / 8080) so the existing deployment never has to move.
 	ListenAddr string
 
-	// Upstream is the WeKnora backend the gateway proxies to. It should bind
-	// to loopback so it cannot be reached directly.
+	// Upstream is what the gateway proxies to. In the full compose layout
+	// this is the frontend nginx (:80), which in turn forwards /api/ to
+	// app:8080. Point it at http://app:8080 only if the frontend is absent.
 	Upstream string
 
 	// PublicBaseURL is what the browser sees. Used to build the DingTalk
@@ -44,9 +51,13 @@ type Config struct {
 	// and falls back to phone then unionId.
 	EmailStrategy string
 
-	// AllowedRedirectPrefix guards the redirect_uri handed to us by the
-	// WeKnora frontend. Anything outside it is rejected.
-	AllowedRedirectPrefix string
+	// AllowedRedirectHosts lists the hosts whose redirect_uri we accept.
+	// Ports are ignored on purpose: WeKnora builds its callback from the
+	// host the browser is on, and after login the browser sits on the native
+	// frontend (:80) rather than the gateway (:8081). Defaults to the host of
+	// PublicBaseURL. ALLOWED_REDIRECT_HOSTS overrides it, "*.example.com"
+	// allows subdomains.
+	AllowedRedirectHosts []string
 
 	// LocalLoginAllowlist holds the emails still permitted to use the
 	// password endpoint. Empty means password login stays fully open.
@@ -65,26 +76,43 @@ type Config struct {
 }
 
 func loadConfig() (*Config, error) {
+	envName := env("ENV", "local")
+
 	cfg := &Config{
-		ListenAddr:            env("GATEWAY_ADDR", ":8080"),
-		Upstream:              strings.TrimRight(env("UPSTREAM", "http://127.0.0.1:8081"), "/"),
-		PublicBaseURL:         strings.TrimRight(env("PUBLIC_BASE_URL", "http://localhost:8080"), "/"),
-		InternalBaseURL:       strings.TrimRight(env("INTERNAL_BASE_URL", "http://127.0.0.1:8080"), "/"),
-		ClientID:              env("CLIENT_ID", "weknora"),
-		ClientSecret:          env("CLIENT_SECRET", ""),
-		DingTalkAppKey:        env("DINGTALK_APP_KEY", ""),
-		DingTalkAppSecret:     env("DINGTALK_APP_SECRET", ""),
-		DingTalkCorpID:        env("DINGTALK_CORP_ID", ""),
-		SyncProfile:           envBool("DINGTALK_SYNC_PROFILE", true),
-		EmailStrategy:         strings.ToLower(env("DINGTALK_EMAIL_STRATEGY", "union")),
-		AllowedRedirectPrefix: env("ALLOWED_REDIRECT_PREFIX", ""),
-		HidePasswordForm:      envBool("HIDE_PASSWORD_FORM", true),
-		DataDir:               env("DATA_DIR", "./data"),
-		MockUser:              env("MOCK_USER", ""),
+		Env:               envName,
+		ListenAddr:        env("GATEWAY_ADDR", ":8080"),
+		Upstream:          strings.TrimRight(env("UPSTREAM", "http://127.0.0.1:8081"), "/"),
+		PublicBaseURL:     strings.TrimRight(env("PUBLIC_BASE_URL", "http://localhost:8080"), "/"),
+		InternalBaseURL:   strings.TrimRight(env("INTERNAL_BASE_URL", "http://127.0.0.1:8080"), "/"),
+		ClientID:          env("CLIENT_ID", "weknora"),
+		ClientSecret:      env("CLIENT_SECRET", ""),
+		DingTalkAppKey:    env("DINGTALK_APP_KEY", ""),
+		DingTalkAppSecret: env("DINGTALK_APP_SECRET", ""),
+		DingTalkCorpID:    env("DINGTALK_CORP_ID", ""),
+		SyncProfile:       envBool("DINGTALK_SYNC_PROFILE", true),
+		EmailStrategy:     strings.ToLower(env("DINGTALK_EMAIL_STRATEGY", "union")),
+		HidePasswordForm:  envBool("HIDE_PASSWORD_FORM", true),
+		// Each environment keeps its own data dir, so the signing key and the
+		// unionId bindings of one environment can never leak into another.
+		DataDir:  env("DATA_DIR", "./data/"+envName),
+		MockUser: env("MOCK_USER", ""),
 	}
 
-	if cfg.AllowedRedirectPrefix == "" {
-		cfg.AllowedRedirectPrefix = cfg.PublicBaseURL
+	if raw := strings.TrimSpace(os.Getenv("ALLOWED_REDIRECT_HOSTS")); raw != "" {
+		for _, item := range strings.Split(raw, ",") {
+			if item = strings.ToLower(strings.TrimSpace(item)); item != "" {
+				cfg.AllowedRedirectHosts = append(cfg.AllowedRedirectHosts, item)
+			}
+		}
+	}
+	if len(cfg.AllowedRedirectHosts) == 0 {
+		host := strings.ToLower(strings.TrimSpace(cfg.PublicBaseURL))
+		if u, err := url.Parse(host); err == nil && u.Hostname() != "" {
+			cfg.AllowedRedirectHosts = []string{u.Hostname()}
+		}
+		if len(cfg.AllowedRedirectHosts) == 0 {
+			return nil, fmt.Errorf("cannot derive redirect host from PUBLIC_BASE_URL %q; set ALLOWED_REDIRECT_HOSTS", cfg.PublicBaseURL)
+		}
 	}
 
 	if cfg.EmailStrategy != "union" && cfg.EmailStrategy != "profile" {
