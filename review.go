@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -201,6 +203,11 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 
 	log.Printf("review: held %s %s kb=%s uploader=%s reviewer=%s size=%d id=%s",
 		r.Method, r.URL.Path, kbID, uploader.Email, reviewerEmail, bodySize, item.ID)
+
+	// Push the approval card to the reviewer and (optionally) a group mirror.
+	// Both are best-effort and never block or fail the hold itself.
+	g.notifyReviewerCard(item)
+	g.broadcastHold(item)
 
 	reviewer := reviewerLabel(item)
 	writeHoldResponse(w, holdResponse{
@@ -620,26 +627,54 @@ func (g *Gateway) canDecide(sess *SessionClaims, item *ReviewItem) bool {
 // uploader's captured credentials. On success the upload enters WeKnora
 // exactly as it would have without the gateway in the middle.
 func (g *Gateway) ApproveItem(sess *SessionClaims, id string) (bool, string) {
-	item := g.review.Claim(id)
+	item := g.review.Get(id)
 	if item == nil {
 		return false, "条目不存在或已处理"
 	}
 	if !g.canDecide(sess, item) {
-		g.review.Release(id, "")
 		return false, "只有知识库所有者或管理员可以审批"
+	}
+	return g.decideApprove(id, "web:"+sess.Email)
+}
+
+// RejectItem drops the held request and notifies the uploader via DingTalk.
+func (g *Gateway) RejectItem(sess *SessionClaims, id, reason string) (bool, string) {
+	item := g.review.Get(id)
+	if item == nil {
+		return false, "条目不存在或已处理"
+	}
+	if !g.canDecide(sess, item) {
+		return false, "只有知识库所有者或管理员可以审批"
+	}
+	return g.decideReject(id, reason, "web:"+sess.Email)
+}
+
+// decideApprove is the shared decision core: web dialog and the DingTalk
+// one-tap page both land here. The Claim latch keeps the two channels
+// race-free — whichever acts first wins, the other sees the final state.
+func (g *Gateway) decideApprove(id, actor string) (bool, string) {
+	item := g.review.Claim(id)
+	if item == nil {
+		return false, "条目不存在或已处理"
 	}
 
 	ok, replayErr := g.replay(item)
 	if ok {
+		item.DecidedBy = actor
 		g.review.Finish(id, ReviewApproved, "")
-		log.Printf("review: approved id=%s title=%q by=%s", id, item.Title, sess.Email)
+		log.Printf("review: approved id=%s title=%q by=%s", id, item.Title, actor)
+		g.notifyResultAsync(item, true, "")
 		return true, ""
 	}
 
 	if isAuthError(replayErr) {
+		item.DecidedBy = actor
 		g.review.Finish(id, ReviewExpired, "上传者登录凭证已过期")
-		g.notifyUploaderAsync(item, fmt.Sprintf(
-			"您上传的「%s」因长时间未完成审核已过期（登录凭证失效），请重新上传。", displayTitle(item)))
+		expired := fmt.Sprintf(
+			"### ⚠️ 审批超时\n\n**%s** 因长时间未完成审核已过期（登录凭证失效）\n\n"+
+				"**知识库**：%s\n\n---\n\n<font color=#999999>请重新上传</font>",
+			displayTitle(item), kbLabel(item))
+		g.notifyUploaderAsync(item, "审批超时提醒", expired)
 		return false, "上传者的登录凭证已过期，无法入库；已通知其重新上传"
 	}
 
@@ -647,25 +682,22 @@ func (g *Gateway) ApproveItem(sess *SessionClaims, id string) (bool, string) {
 	return false, "入库失败：" + replayErr.Error() + "，可重试"
 }
 
-// RejectItem drops the held request and notifies the uploader via DingTalk.
-func (g *Gateway) RejectItem(sess *SessionClaims, id, reason string) (bool, string) {
+// decideReject is the shared rejection core (see decideApprove).
+func (g *Gateway) decideReject(id, reason, actor string) (bool, string) {
 	item := g.review.Claim(id)
 	if item == nil {
 		return false, "条目不存在或已处理"
 	}
-	if !g.canDecide(sess, item) {
-		g.review.Release(id, "")
-		return false, "只有知识库所有者或管理员可以审批"
-	}
 
+	item.DecidedBy = actor
 	g.review.Finish(id, ReviewRejected, reason)
-	log.Printf("review: rejected id=%s title=%q by=%s reason=%q", id, item.Title, sess.Email, reason)
+	log.Printf("review: rejected id=%s title=%q by=%s reason=%q", id, item.Title, actor, reason)
 
 	text := fmt.Sprintf("您上传的「%s」未通过知识库%s审核，未入库。", displayTitle(item), kbLabel(item))
 	if reason != "" {
 		text += "原因：" + reason
 	}
-	g.notifyUploaderAsync(item, text)
+	g.notifyResultAsync(item, false, reason)
 	return true, ""
 }
 
@@ -714,26 +746,184 @@ func isAuthError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "replay auth error")
 }
 
+// notifyResultAsync sends the uploader the decision receipt: approved and
+// ingested, or rejected with the reason. Best effort like every push.
+func (g *Gateway) notifyResultAsync(item *ReviewItem, approved bool, reason string) {
+	if !approved && reason == "" {
+		reason = "未填写"
+	}
+	title, markdown := resultMarkdown(item, approved, reason)
+	g.notifyUploaderAsync(item, title, markdown)
+}
+
+// resultMarkdown renders the receipt card. Rejection always surfaces the
+// reason prominently.
+func resultMarkdown(item *ReviewItem, approved bool, reason string) (string, string) {
+	now := time.Now().Format("2006-01-02 15:04")
+	if approved {
+		md := fmt.Sprintf(
+			"### ✅ 审批通过\n\n**%s** 已通过审批，文档成功入库\n\n"+
+				"**知识库**：%s\n\n**时间**：%s\n\n"+
+				"---\n\n<font color=#999999>可到 WeKnora 知识库中查看</font>",
+			displayTitle(item), kbLabel(item), now)
+		return "审批通过", md
+	}
+	md := fmt.Sprintf(
+		"### ❌ 审批未通过\n\n**%s** 未通过审核，文档未入库\n\n"+
+			"**知识库**：%s\n\n**原因**：%s\n\n**时间**：%s\n\n"+
+			"---\n\n<font color=#999999>可修改后重新提交</font>",
+		displayTitle(item), kbLabel(item), reason, now)
+	return "审批未通过", md
+}
+
 // notifyUploaderAsync maps the uploader's email back to a DingTalk unionId and
-// sends a work notification. Best effort: notification failures are logged,
-// never surfaced to the reviewer.
-func (g *Gateway) notifyUploaderAsync(item *ReviewItem, text string) {
+// sends the receipt via the robot chat (work-notification fallback). Best
+// effort: notification failures are logged, never surfaced to the reviewer.
+func (g *Gateway) notifyUploaderAsync(item *ReviewItem, title, markdown string) {
 	if g.dt == nil || g.cfg.DingTalkAgentID == "" {
 		log.Printf("review: skip notification for %s (agent_id unset or mock mode)", item.UploaderEmail)
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
 		unionID := g.uploaderUnionID(item.UploaderEmail)
 		if unionID == "" {
 			log.Printf("review: no unionId bound for uploader %s, notification skipped", item.UploaderEmail)
 			return
 		}
-		if err := g.dt.NotifyUser(ctx, g.cfg.DingTalkAgentID, unionID, text); err != nil {
+		if err := g.pushDingTalk(unionID, title, markdown, nil, plainText(markdown)); err != nil {
 			log.Printf("review: dingtalk notify failed for %s: %v", item.UploaderEmail, err)
 		}
 	}()
+}
+
+// ---- DingTalk approval card ----
+
+// pushDingTalk delivers a notification via the enterprise robot's 1:1 chat
+// (lands in the chat list); when the robot channel fails (capability not
+// enabled, etc.) it falls back to the work-notification drawer so pushes
+// never get lost.
+func (g *Gateway) pushDingTalk(unionID, title, markdown string, buttons [][2]string, fallbackText string) error {
+	if g.dt == nil || g.cfg.DingTalkAgentID == "" {
+		return fmt.Errorf("dingtalk push disabled")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := g.dt.NotifyRobotSingle(ctx, g.cfg.DingTalkAppKey, unionID, title, markdown); err != nil {
+		log.Printf("review: robot single push failed (%v), falling back to work notification", err)
+		if len(buttons) > 0 {
+			return g.dt.NotifyCard(ctx, g.cfg.DingTalkAgentID, unionID, title, markdown, buttons)
+		}
+		return g.dt.NotifyUser(ctx, g.cfg.DingTalkAgentID, unionID, fallbackText)
+	}
+	return nil
+}
+
+// notifyReviewerCard pushes the approval message to the KB reviewer: the
+// submission details plus one-tap 通过/拒绝 buttons linking to the signed
+// approval page. Best effort, fire and forget.
+func (g *Gateway) notifyReviewerCard(item *ReviewItem) {
+	if g.dt == nil || g.cfg.DingTalkAgentID == "" || item.ReviewerEmail == "" {
+		return
+	}
+	go func() {
+		unionID := g.uploaderUnionID(item.ReviewerEmail)
+		if unionID == "" {
+			log.Printf("review: no unionId bound for reviewer %s, card skipped", item.ReviewerEmail)
+			return
+		}
+		title := "文档审批提醒"
+		markdown := fmt.Sprintf(
+			"### 📋 %s\n\n**%s** 已提交审批，等待您处理\n\n"+
+				"**知识库**：%s\n\n**上传人**：%s\n\n**大小**：%s\n\n**时间**：%s\n\n"+
+				"---\n\n"+
+				"**[%s](%s)**\n\n"+
+				"**[%s](%s)**\n\n"+
+				"**[%s](%s)**\n\n"+
+				"<font color=#999999>也可到 WeKnora 网页端处理</font>",
+			title, displayTitle(item), kbLabel(item),
+			item.UploaderName, humanSize(item.BodySize),
+			item.CreatedAt.Format("2006-01-02 15:04"),
+			"查看审批文件", g.approveURL(item, "view"),
+			"通过并入库", g.approveURL(item, "approve"),
+			"拒绝", g.approveURL(item, "reject"))
+		fallback := fmt.Sprintf("您有一条文档审批待处理：%s（知识库%s，上传人 %s）。",
+			item.Title, kbLabel(item), item.UploaderName)
+		buttons := [][2]string{
+			{"通过并入库", g.approveURL(item, "approve")},
+			{"拒绝", g.approveURL(item, "reject")},
+		}
+		if err := g.pushDingTalk(unionID, title, markdown, buttons, fallback); err != nil {
+			log.Printf("review: reviewer push failed for %s: %v", item.ReviewerEmail, err)
+		} else {
+			log.Printf("review: approval push sent to reviewer %s for %s", item.ReviewerEmail, item.ID)
+		}
+	}()
+}
+
+// broadcastHold mirrors the pending submission into a group robot webhook
+// (read-only visibility). Fire and forget.
+func (g *Gateway) broadcastHold(item *ReviewItem) {
+	if g.cfg.ReviewBotWebhook == "" {
+		return
+	}
+	lines := []string{
+		fmt.Sprintf("- **文档**：%s", item.Title),
+		fmt.Sprintf("- **知识库**：%s", item.KBName),
+		fmt.Sprintf("- **上传人**：%s", item.UploaderName),
+		fmt.Sprintf("- **大小**：%s", humanSize(item.BodySize)),
+		fmt.Sprintf("- **时间**：%s", item.CreatedAt.Format("2006-01-02 15:04")),
+		fmt.Sprintf("- **审核人**：%s", reviewerLabel(item)),
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := NotifyWebhook(ctx, g.cfg.ReviewBotWebhook, "文档审批提醒", lines); err != nil {
+			log.Printf("review: group broadcast failed: %v", err)
+		}
+	}()
+}
+
+func humanSize(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%.1f MB", float64(n)/1024/1024)
+	}
+}
+
+// ---- one-tap approval tokens ----
+
+// actionTokenSig signs item|act|exp with the gateway's state key. The token
+// travels inside the DingTalk card to the reviewer only; presenting a valid
+// signature authorizes the decision, no web session required.
+func (g *Gateway) actionTokenSig(itemID, act string, exp int64) string {
+	body := fmt.Sprintf("%s|%s|%d", itemID, act, exp)
+	return b64(g.signer.mac(body))
+}
+
+// verifyActionToken checks act validity, expiry and signature. "view" is the
+// read-only variant that lets the DingTalk card open the original file.
+func (g *Gateway) verifyActionToken(itemID, act string, exp int64, sig string) bool {
+	switch act {
+	case "approve", "reject", "view":
+	default:
+		return false
+	}
+	if exp <= 0 || time.Now().Unix() > exp {
+		return false
+	}
+	return hmac.Equal([]byte(g.actionTokenSig(itemID, act, exp)), []byte(sig))
+}
+
+// approveURL builds the one-tap approval link embedded in the DingTalk card.
+func (g *Gateway) approveURL(item *ReviewItem, act string) string {
+	exp := time.Now().Add(g.cfg.ReviewTokenTTL).Unix()
+	sig := g.actionTokenSig(item.ID, act, exp)
+	return fmt.Sprintf("%s/sso/approve?item=%s&act=%s&exp=%d&sig=%s",
+		g.cfg.PublicBaseURL, url.QueryEscape(item.ID), act, exp, url.QueryEscape(sig))
 }
 
 // uploaderUnionID reverses resolveEmail: synthetic addresses carry the

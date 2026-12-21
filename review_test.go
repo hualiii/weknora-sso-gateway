@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // recordedRequest is what the fake upstream saw.
@@ -106,6 +108,8 @@ func newReviewGateway(t *testing.T) (*Gateway, *ReviewStore, *upstreamRecorder) 
 			ReviewMaxBodyMB: 200,
 			ReviewAdmins:    []string{"boss@corp.com"},
 			Upstream:        up.srv.URL,
+			PublicBaseURL:   "http://192.168.23.128:8080",
+			ReviewTokenTTL:  7 * 24 * time.Hour,
 		},
 		store:  store,
 		signer: newTestSigner(t),
@@ -533,7 +537,7 @@ func TestServeSpoolFile(t *testing.T) {
 
 	httpReq := httptest.NewRequest("GET", "/sso/review/api/items/"+item.ID+"/file", nil)
 	rec2 := httptest.NewRecorder()
-	g.serveSpool(rec2, httpReq, item)
+	g.serveSpool(rec2, httpReq, item, false)
 	if rec2.Body.String() != "FILEBYTES" {
 		t.Errorf("spool file = %q", rec2.Body.String())
 	}
@@ -547,7 +551,7 @@ func TestServeSpoolFile(t *testing.T) {
 	item3 := reviews.List(ReviewPending)[0]
 	_ = rec3
 	rec4 := httptest.NewRecorder()
-	g.serveSpool(rec4, httpReq, item3)
+	g.serveSpool(rec4, httpReq, item3, false)
 	if ct := rec4.Header().Get("Content-Type"); strings.Contains(ct, "html") {
 		t.Errorf("html content-type must be neutralised, got %s", ct)
 	}
@@ -766,5 +770,145 @@ func TestItemsPayloadFields(t *testing.T) {
 	_ = json.Unmarshal(rec3.Body.Bytes(), &resp3)
 	if resp3.Data.CanReview || resp3.Data.PendingForMe != 0 || len(resp3.Data.Items) != 0 {
 		t.Errorf("stranger payload = %+v", resp3.Data)
+	}
+}
+
+// The DingTalk one-tap flow: signed URL → confirm page → POST decision.
+// Also covers tampered/expired tokens and the already-decided idempotency.
+func TestOneTapApprovalFlow(t *testing.T) {
+	g, reviews, up := newReviewGateway(t)
+	g.cfg.PublicBaseURL = "http://192.168.23.128:8080"
+	g.cfg.ReviewTokenTTL = 7 * 24 * time.Hour
+
+	rec := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
+		`{"url":"https://example.com/tap.pdf","title":"一键审批"}`, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hold failed: %d", rec.Code)
+	}
+	item := reviews.List(ReviewPending)[0]
+
+	// Valid link → confirmation page with the item details.
+	pageURL := g.approveURL(item, "approve")
+	req := httptest.NewRequest("GET", pageURL, nil)
+	rec2 := httptest.NewRecorder()
+	g.handleApprovePage(rec2, req)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "确认通过") || !strings.Contains(rec2.Body.String(), "一键审批") {
+		t.Fatalf("confirm page wrong: %d %s", rec2.Code, truncate(rec2.Body.String(), 200))
+	}
+
+	// Tampered signature → rejected.
+	tampered := strings.Replace(pageURL, "sig=", "sig=x", 1)
+	rec3 := httptest.NewRecorder()
+	g.handleApprovePage(rec3, httptest.NewRequest("GET", tampered, nil))
+	if !strings.Contains(rec3.Body.String(), "链接无效") {
+		t.Errorf("tampered token must be rejected, got %s", truncate(rec3.Body.String(), 120))
+	}
+
+	// Expired token → rejected.
+	expired := g.cfg.PublicBaseURL + fmt.Sprintf("/sso/approve?item=%s&act=approve&exp=%d&sig=%s",
+		item.ID, time.Now().Add(-time.Hour).Unix(), g.actionTokenSig(item.ID, "approve", time.Now().Add(-time.Hour).Unix()))
+	rec4 := httptest.NewRecorder()
+	g.handleApprovePage(rec4, httptest.NewRequest("GET", expired, nil))
+	if !strings.Contains(rec4.Body.String(), "链接无效") {
+		t.Errorf("expired token must be rejected, got %s", truncate(rec4.Body.String(), 120))
+	}
+
+	// POST confirm → decision executed with dingtalk actor, doc replayed.
+	confirm := strings.Replace(pageURL, "/sso/approve?", "/sso/approve/confirm?", 1)
+	post := httptest.NewRequest("POST", confirm, nil)
+	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec5 := httptest.NewRecorder()
+	g.handleApproveConfirm(rec5, post)
+	if !strings.Contains(rec5.Body.String(), "已通过审批") {
+		t.Errorf("result page wrong: %s", truncate(rec5.Body.String(), 160))
+	}
+
+	got := reviews.Get(item.ID)
+	if got.Status != ReviewApproved {
+		t.Errorf("status = %s, want approved", got.Status)
+	}
+	if !strings.HasPrefix(got.DecidedBy, "dingtalk:") {
+		t.Errorf("decided_by = %q, want dingtalk actor", got.DecidedBy)
+	}
+	replay := up.last()
+	if !strings.HasSuffix(replay.Path, "/knowledge/url") {
+		t.Errorf("replay path = %s", replay.Path)
+	}
+
+	// Replaying the same link shows the final state instead of re-deciding.
+	rec6 := httptest.NewRecorder()
+	g.handleApprovePage(rec6, httptest.NewRequest("GET", pageURL, nil))
+	if !strings.Contains(rec6.Body.String(), "已通过审批") {
+		t.Errorf("decided page wrong: %s", truncate(rec6.Body.String(), 120))
+	}
+}
+
+// The reject token path records the reason and notifies via the shared core.
+func TestOneTapRejectFlow(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+
+	rec := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
+		`{"url":"https://example.com/r.pdf","title":"拒绝链路"}`, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hold failed: %d", rec.Code)
+	}
+	item := reviews.List(ReviewPending)[0]
+
+	pageURL := g.approveURL(item, "reject")
+	form := strings.TrimPrefix(pageURL, g.cfg.PublicBaseURL+"/sso/approve?") + "&reason=内容不符"
+	post := httptest.NewRequest("POST", "/sso/approve/confirm?"+form, nil)
+	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec2 := httptest.NewRecorder()
+	g.handleApproveConfirm(rec2, post)
+
+	if !strings.Contains(rec2.Body.String(), "未通过审批") {
+		t.Errorf("result page wrong: %s", truncate(rec2.Body.String(), 160))
+	}
+	got := reviews.Get(item.ID)
+	if got.Status != ReviewRejected || got.LastError != "内容不符" {
+		t.Errorf("reject state wrong: %+v", got)
+	}
+	if !strings.HasPrefix(got.DecidedBy, "dingtalk:") {
+		t.Errorf("decided_by = %q", got.DecidedBy)
+	}
+}
+
+// The card's 查看审批文件 link (act=view) streams the original file inline
+// while pending, and shows the decided-state page afterwards.
+func TestViewFileLink(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+
+	rec := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/file",
+		"VIEWFILEBYTES", "application/pdf")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hold failed: %d", rec.Code)
+	}
+	item := reviews.List(ReviewPending)[0]
+
+	// Pending → file bytes inline.
+	viewURL := g.approveURL(item, "view")
+	req := httptest.NewRequest("GET", viewURL, nil)
+	rec2 := httptest.NewRecorder()
+	g.handleApprovePage(rec2, req)
+	if rec2.Body.String() != "VIEWFILEBYTES" {
+		t.Errorf("view page = %q, want file bytes", truncate(rec2.Body.String(), 120))
+	}
+	if cd := rec2.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "inline") {
+		t.Errorf("disposition = %q, want inline", cd)
+	}
+	if ct := rec2.Header().Get("Content-Type"); ct != "application/pdf" {
+		t.Errorf("content-type = %q", ct)
+	}
+
+	// Decided → state page, no dead download.
+	httpReq := httptest.NewRequest("POST", "/sso/approve/api/items/"+item.ID+"/approve", nil)
+	httpReq.AddCookie(newTestSession(t, g, "alice@corp.com"))
+	if ok, msg := g.ApproveItem(g.sessionFrom(httpReq), item.ID); !ok {
+		t.Fatalf("approve failed: %s", msg)
+	}
+	rec3 := httptest.NewRecorder()
+	g.handleApprovePage(rec3, httptest.NewRequest("GET", viewURL, nil))
+	if !strings.Contains(rec3.Body.String(), "已通过审批") {
+		t.Errorf("decided view page wrong: %s", truncate(rec3.Body.String(), 120))
 	}
 }

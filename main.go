@@ -45,9 +45,9 @@ func main() {
 	log.Printf("email key     %s", cfg.EmailStrategy)
 	log.Printf("hide form     %v", cfg.HidePasswordForm)
 	log.Printf("login guard   %v", len(cfg.LocalLoginAllowlist) > 0)
-	log.Printf("upload review %v (admins=%d max_body=%dMB retention=%dd agent_notify=%v)",
+	log.Printf("upload review %v (admins=%d max_body=%dMB retention=%dd agent_notify=%v token_ttl=%s group_bot=%v)",
 		cfg.ReviewEnabled, len(cfg.ReviewAdmins), cfg.ReviewMaxBodyMB, cfg.ReviewRetentionDays,
-		cfg.DingTalkAgentID != "")
+		cfg.DingTalkAgentID != "", cfg.ReviewTokenTTL, cfg.ReviewBotWebhook != "")
 	if cfg.MockUser != "" {
 		log.Printf("MOCK MODE     every login resolves to %s", cfg.MockUser)
 	}

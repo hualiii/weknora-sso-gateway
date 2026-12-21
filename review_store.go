@@ -75,6 +75,10 @@ type ReviewItem struct {
 	Status    ReviewStatus `json:"status"`
 	LastError string       `json:"last_error,omitempty"`
 
+	// DecidedBy records who made the terminal call: "web:<email>" from the
+	// dialog, or "dingtalk:<email>" via the one-tap approval page.
+	DecidedBy string `json:"decided_by,omitempty"`
+
 	CreatedAt time.Time `json:"created_at"`
 	DecidedAt time.Time `json:"decided_at,omitempty"`
 

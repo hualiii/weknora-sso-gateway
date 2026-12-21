@@ -57,6 +57,12 @@ func (g *Gateway) routes() http.Handler {
 	mux.HandleFunc("POST /sso/review/api/items/{id}/approve", g.withSession(g.handleReviewItemAction))
 	mux.HandleFunc("POST /sso/review/api/items/{id}/reject", g.withSession(g.handleReviewItemAction))
 
+	// One-tap approval page for DingTalk cards. Token-gated (HMAC link),
+	// deliberately outside the session guard.
+	mux.HandleFunc("GET /sso/approve", g.handleApprovePage)
+	mux.HandleFunc("POST /sso/approve/confirm", g.handleApproveConfirm)
+	mux.HandleFunc("GET /sso/approve/file", g.handleApproveFile)
+
 	mux.HandleFunc("/", g.handleProxy)
 	return withLogging(mux)
 }

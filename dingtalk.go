@@ -284,6 +284,161 @@ func (d *DingTalk) NotifyUser(ctx context.Context, agentID, unionID, text string
 	return nil
 }
 
+// NotifyRobotSingle sends a markdown message as the enterprise robot in a
+// 1:1 chat with the target user — the message lands in the chat list like a
+// real bot conversation instead of the work-notification drawer. robotCode
+// is the app's AppKey. Markdown links inside the text are clickable, which
+// is how the approval buttons reach DingTalk.
+func (d *DingTalk) NotifyRobotSingle(ctx context.Context, robotCode, unionID, title, markdown string) error {
+	token, err := d.corpAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	userID, err := d.userIDByUnionID(ctx, token, unionID)
+	if err != nil {
+		return err
+	}
+
+	msgParam, _ := json.Marshal(map[string]string{"title": title, "text": markdown})
+	payload, _ := json.Marshal(map[string]any{
+		"robotCode": robotCode,
+		"userIds":   []string{userID},
+		"msgKey":    "sampleMarkdown",
+		"msgParam":  string(msgParam),
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		dingTalkAPIBase+"/v1.0/robot/oToMessages/batchSend", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-acs-dingtalk-access-token", token)
+
+	var out struct {
+		ProcessQueryKey string `json:"processQueryKey"`
+		Code            string `json:"code"`
+		Message         string `json:"message"`
+	}
+	if err := d.doJSON(req, &out); err != nil {
+		return err
+	}
+	if out.Code != "" {
+		return fmt.Errorf("robot single push failed: code=%s message=%s", out.Code, out.Message)
+	}
+	return nil
+}
+
+// NotifyCard pushes an action_card work notification to one user: the title,
+// a markdown body (审批单详情) and up to three URL buttons. This is what the
+// review flow sends to the KB reviewer. The API requires both `markdown`
+// (full body) and `text` (short preview); errcode 400002 fires if either is
+// missing.
+func (d *DingTalk) NotifyCard(ctx context.Context, agentID, unionID, title, markdown string, buttons [][2]string) error {
+	token, err := d.corpAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	userID, err := d.userIDByUnionID(ctx, token, unionID)
+	if err != nil {
+		return err
+	}
+
+	card := map[string]any{
+		"title":           title,
+		"text":            plainText(markdown),
+		"markdown":        markdown,
+		"btn_orientation": "1",
+	}
+	switch len(buttons) {
+	case 0:
+		card["single_title"] = "查看详情"
+		card["single_url"] = "https://www.dingtalk.com"
+	case 1:
+		card["single_title"] = buttons[0][0]
+		card["single_url"] = buttons[0][1]
+	default:
+		btns := make([]map[string]string, 0, len(buttons))
+		for _, b := range buttons {
+			btns = append(btns, map[string]string{"title": b[0], "action_url": b[1]})
+		}
+		card["btn_json_list"] = btns
+	}
+
+	url := fmt.Sprintf("%s/topapi/message/corpconversation/asyncsend_v2?access_token=%s", dingTalkOAPI, token)
+	body, _ := json.Marshal(map[string]any{
+		"agent_id":    agentID,
+		"userid_list": userID,
+		"msg":         map[string]any{"msgtype": "action_card", "action_card": card},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	var out struct {
+		ErrCode int    `json:"errcode"`
+		ErrMsg  string `json:"errmsg"`
+		TaskID  int64  `json:"task_id"`
+	}
+	if err := d.doJSON(req, &out); err != nil {
+		return err
+	}
+	if out.ErrCode != 0 {
+		return fmt.Errorf("dingtalk card push failed: errcode=%d errmsg=%s", out.ErrCode, out.ErrMsg)
+	}
+	return nil
+}
+
+// NotifyWebhook broadcasts a markdown message through a custom group robot
+// webhook. Read-only visibility: the group sees the approval card, decisions
+// still happen via the reviewer's card or the web dialog.
+func NotifyWebhook(ctx context.Context, webhook, title string, lines []string) error {
+	if webhook == "" {
+		return nil
+	}
+	md := "### " + title + "\n"
+	for _, l := range lines {
+		md += l + "\n"
+	}
+	body, _ := json.Marshal(map[string]any{
+		"msgtype": "markdown",
+		"markdown": map[string]string{
+			"title": title,
+			"text":  md,
+		},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhook, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := sharedHTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return err
+	}
+	var out struct {
+		ErrCode int    `json:"errcode"`
+		ErrMsg  string `json:"errmsg"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return fmt.Errorf("webhook decode failed: %w (body=%s)", err, truncate(string(raw), 200))
+	}
+	if out.ErrCode != 0 {
+		return fmt.Errorf("webhook push failed: errcode=%d errmsg=%s", out.ErrCode, out.ErrMsg)
+	}
+	return nil
+}
+
+// sharedHTTPClient backs the webhook call; kept separate from d.client so the
+// package-level function needs no receiver.
+var sharedHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
 func (d *DingTalk) doJSON(req *http.Request, out any) error {
 	resp, err := d.client.Do(req)
 	if err != nil {
@@ -301,6 +456,15 @@ func (d *DingTalk) doJSON(req *http.Request, out any) error {
 		return fmt.Errorf("dingtalk decode failed: %w (body=%s)", err, truncate(string(raw), 300))
 	}
 	return nil
+}
+
+// plainText strips markdown emphasis and collapses whitespace for the short
+// preview (`text`) field of the action_card.
+func plainText(md string) string {
+	s := strings.ReplaceAll(md, "**", "")
+	s = strings.ReplaceAll(s, "\n\n", "\n")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
 }
 
 func truncate(s string, n int) string {

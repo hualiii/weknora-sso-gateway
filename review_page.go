@@ -245,7 +245,7 @@ func (g *Gateway) handleReviewItemAction(w http.ResponseWriter, r *http.Request)
 
 	switch action {
 	case "file":
-		g.serveSpool(w, r, item)
+		g.serveSpool(w, r, item, false)
 	case "approve":
 		ok, msg := g.ApproveItem(sess, id)
 		writeJSON(w, ternary(ok, http.StatusOK, http.StatusBadRequest), map[string]any{
@@ -269,8 +269,10 @@ func (g *Gateway) handleReviewItemAction(w http.ResponseWriter, r *http.Request)
 }
 
 // serveSpool streams the original upload back to the reviewer. The stored
-// Content-Type lets the browser preview text/markdown/images inline.
-func (g *Gateway) serveSpool(w http.ResponseWriter, r *http.Request, item *ReviewItem) {
+// Content-Type lets the browser preview text/markdown/images inline. The
+// DingTalk card uses inline so the file previews right in the chat; the web
+// dialog downloads it as an attachment.
+func (g *Gateway) serveSpool(w http.ResponseWriter, r *http.Request, item *ReviewItem, inline bool) {
 	f, err := g.review.OpenBody(item)
 	if err != nil {
 		http.Error(w, "暂存文件已不存在", http.StatusNotFound)
@@ -292,9 +294,30 @@ func (g *Gateway) serveSpool(w http.ResponseWriter, r *http.Request, item *Revie
 	if name == "" {
 		name = item.ID
 	}
-	w.Header().Set("Content-Disposition", "attachment; filename=\""+name+"\"; filename*=UTF-8''"+url.QueryEscape(name))
+	disposition := "attachment"
+	if inline {
+		disposition = "inline"
+	}
+	w.Header().Set("Content-Disposition", disposition+"; filename=\""+name+"\"; filename*=UTF-8''"+url.QueryEscape(name))
 	w.Header().Set("Content-Length", strconv.FormatInt(item.BodySize, 10))
 	_, _ = io.Copy(w, f)
+}
+
+// handleApproveFile serves the original file for the DingTalk card's 查看审批
+// 文件 link, gated by the same HMAC token family (act=view) and rendered
+// inline so DingTalk previews it natively.
+func (g *Gateway) handleApproveFile(w http.ResponseWriter, r *http.Request) {
+	itemID, act, ok := g.parseActionToken(r)
+	if !ok || act != "view" {
+		http.Error(w, "链接无效或已过期", http.StatusForbidden)
+		return
+	}
+	item := g.review.Get(itemID)
+	if item == nil {
+		http.Error(w, "该审批条目不存在或已被清理", http.StatusNotFound)
+		return
+	}
+	g.serveSpool(w, r, item, true)
 }
 
 func sanitizeFilename(name string) string {

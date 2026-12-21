@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds every knob the gateway needs. Everything is environment driven
@@ -94,8 +95,19 @@ type Config struct {
 	ReviewRetentionDays int
 
 	// DingTalkAgentID is the micro-app AgentId used by corpconversation
-	// asyncsend_v2. Empty disables the reject/expire notifications.
+	// asyncsend_v2. Empty disables every DingTalk push (approval cards,
+	// result receipts, reject/expire notices).
 	DingTalkAgentID string
+
+	// ReviewTokenTTL is how long a one-tap approval link stays valid. The
+	// links ride inside DingTalk approval cards sent to the reviewer.
+	// Default 7 days.
+	ReviewTokenTTL time.Duration
+
+	// ReviewBotWebhook is an optional custom-robot webhook; when set, every
+	// new pending item is broadcast to that group read-only (approvals still
+	// happen via the reviewer's card or the web dialog).
+	ReviewBotWebhook string
 }
 
 func loadConfig() (*Config, error) {
@@ -124,6 +136,8 @@ func loadConfig() (*Config, error) {
 		ReviewMaxBodyMB:     envInt("REVIEW_MAX_BODY_MB", 200),
 		ReviewRetentionDays: envInt("REVIEW_RETENTION_DAYS", 30),
 		DingTalkAgentID:     env("DINGTALK_AGENT_ID", ""),
+		ReviewTokenTTL:      time.Duration(envInt("REVIEW_TOKEN_TTL_DAYS", 7)) * 24 * time.Hour,
+		ReviewBotWebhook:    env("REVIEW_BOT_WEBHOOK", ""),
 	}
 
 	for _, item := range strings.Split(env("REVIEW_ADMINS", ""), ",") {

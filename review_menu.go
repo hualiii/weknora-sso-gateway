@@ -376,7 +376,9 @@ const reviewMenuJS = `<script id="gw-review-js">
         + '<span class="gw-badge ' + esc(it.status) + '">' + (STATUS_LABEL[it.status] || esc(it.status)) + '</span>'
         + '<span class="gw-meta">' + esc(it.kb_name || it.kb_id) + ' · ' + fmtSize(it.body_size) + dl + '</span></div>'
         + '<div class="gw-meta">上传者：' + esc(it.uploader_name || it.uploader_email)
-        + ' · ' + esc(fmtTime(it.created_at)) + '</div>'
+        + ' · ' + esc(fmtTime(it.created_at))
+        + (it.status !== 'pending' ? ' · 决定来源：' + (String(it.decided_by || '').indexOf('dingtalk') === 0 ? '钉钉' : '网页') : '')
+        + '</div>'
         + (it.last_error ? '<div class="gw-err">' + esc(it.last_error) + '</div>' : '')
         + actions + '</div>';
     }).join('');
