@@ -1,10 +1,12 @@
-package main
+package server
 
 import (
 	"fmt"
 	"html"
 	"net/http"
 	"strings"
+
+	"weknora-sso-gateway/internal/reviewstore"
 )
 
 // One-tap approval page for DingTalk cards. The card button carries an HMAC
@@ -93,7 +95,7 @@ func parseUnix(s string) (int64, bool) {
 }
 
 // handleApprovePage renders the confirmation page (token-gated). The act
-//=view variant streams the original file inline instead — that is what the
+// =view variant streams the original file inline instead — that is what the
 // card's 查看审批文件 link points at.
 func (g *Gateway) handleApprovePage(w http.ResponseWriter, r *http.Request) {
 	itemID, act, actor, ok := g.parseActionToken(r)
@@ -107,7 +109,7 @@ func (g *Gateway) handleApprovePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if act == "view" {
-		if item.Status != ReviewPending {
+		if item.Status != reviewstore.ReviewPending {
 			// The spool is deleted once decided, so point at the ingested
 			// document instead of a dead download.
 			g.writeApproveStateForItem(w, item)
@@ -116,7 +118,7 @@ func (g *Gateway) handleApprovePage(w http.ResponseWriter, r *http.Request) {
 		g.serveSpool(w, r, item, true)
 		return
 	}
-	if item.Status != ReviewPending {
+	if item.Status != reviewstore.ReviewPending {
 		g.writeApproveStateForItem(w, item)
 		return
 	}
@@ -212,17 +214,17 @@ func (g *Gateway) handleApproveConfirm(w http.ResponseWriter, r *http.Request) {
 
 // writeApproveStateForItem renders the current terminal state of an item —
 // what an old card shows after the decision happened elsewhere.
-func (g *Gateway) writeApproveStateForItem(w http.ResponseWriter, item *ReviewItem) {
+func (g *Gateway) writeApproveStateForItem(w http.ResponseWriter, item *reviewstore.ReviewItem) {
 	switch item.Status {
-	case ReviewApproved:
+	case reviewstore.ReviewApproved:
 		writeApproveState(w, "ok", "该文档已通过审批", "文档已进入知识库「"+item.KBName+"」。")
-	case ReviewRejected:
+	case reviewstore.ReviewRejected:
 		msg := "该文档未通过审批"
 		if item.LastError != "" {
 			msg += "：" + item.LastError
 		}
 		writeApproveState(w, "bad", msg, "上传者已收到通知。")
-	case ReviewExpired:
+	case reviewstore.ReviewExpired:
 		writeApproveState(w, "warn", "该文档已过期", "等待审批超时（上传者登录凭证失效），需上传者重新提交。")
 	default:
 		writeApproveState(w, "warn", "条目仍在待审批", "尚未做出决定，请返回处理。")

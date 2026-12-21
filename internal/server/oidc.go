@@ -1,75 +1,17 @@
-package main
+package server
 
 import (
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"weknora-sso-gateway/internal/auth"
+	"weknora-sso-gateway/internal/dingtalk"
 )
 
 const dingTalkAuthorizeURL = "https://login.dingtalk.com/oauth2/auth"
-
-// Gateway holds everything the HTTP handlers need.
-type Gateway struct {
-	cfg    *Config
-	store  *Store
-	signer *Signer
-	dt     *DingTalk
-
-	// creds records observed WeKnora refresh tokens so replays can survive
-	// the 24h access-token expiry. Assigned in main.go; nil when disabled.
-	creds *CredStore
-
-	// review holds KB ingestion requests until a space owner approves them.
-	// Assigned in main.go; nil in tests that don't exercise review.
-	review *ReviewStore
-}
-
-func NewGateway(cfg *Config, store *Store, signer *Signer) *Gateway {
-	g := &Gateway{cfg: cfg, store: store, signer: signer}
-	if cfg.MockUser == "" {
-		g.dt = NewDingTalk(cfg)
-	}
-	return g
-}
-
-func (g *Gateway) routes() http.Handler {
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("/.well-known/openid-configuration", g.handleDiscovery)
-	// Some clients build the discovery URL from a path-prefixed issuer. Serve
-	// both shapes so either configuration works.
-	mux.HandleFunc("/sso/.well-known/openid-configuration", g.handleDiscovery)
-	mux.HandleFunc("/sso/authorize", g.handleAuthorize)
-	mux.HandleFunc("/sso/callback", g.handleCallback)
-	mux.HandleFunc("/sso/token", g.handleToken)
-	mux.HandleFunc("/sso/userinfo", g.handleUserInfo)
-	mux.HandleFunc("/sso/jwks.json", g.handleJWKS)
-	mux.HandleFunc("/sso/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
-	})
-
-	// Reviewer console. The page itself is public so a reviewer without a
-	// gateway cookie can still load it; every API below requires a session —
-	// either the cookie issued at /sso/callback, or a WeKnora Bearer token
-	// that gets verified upstream and exchanged for a cookie on the spot.
-	mux.HandleFunc("GET /sso/review", g.handleReviewPage)
-	mux.HandleFunc("GET /sso/review/api/items", g.withSession(g.handleReviewItems))
-	mux.HandleFunc("GET /sso/review/api/items/{id}/file", g.withSession(g.handleReviewItemAction))
-	mux.HandleFunc("POST /sso/review/api/items/{id}/approve", g.withSession(g.handleReviewItemAction))
-	mux.HandleFunc("POST /sso/review/api/items/{id}/reject", g.withSession(g.handleReviewItemAction))
-
-	// One-tap approval page for DingTalk cards. Token-gated (HMAC link),
-	// deliberately outside the session guard.
-	mux.HandleFunc("GET /sso/approve", g.handleApprovePage)
-	mux.HandleFunc("POST /sso/approve/confirm", g.handleApproveConfirm)
-	mux.HandleFunc("GET /sso/approve/file", g.handleApproveFile)
-
-	mux.HandleFunc("/", g.handleProxy)
-	return withLogging(mux)
-}
 
 func (g *Gateway) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -106,7 +48,7 @@ func (g *Gateway) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	state := g.signer.SignState(StatePayload{
+	state := g.signer.SignState(auth.StatePayload{
 		OriginState: q.Get("state"),
 		RedirectURI: redirectURI,
 		ClientID:    q.Get("client_id"),
@@ -201,7 +143,7 @@ func (g *Gateway) handleCallback(w http.ResponseWriter, r *http.Request) {
 		name = email
 	}
 
-	issued, err := g.store.IssueCode(&Grant{
+	issued, err := g.store.IssueCode(&auth.Grant{
 		Sub:         profile.UnionID,
 		Email:       email,
 		Name:        name,
@@ -219,7 +161,7 @@ func (g *Gateway) handleCallback(w http.ResponseWriter, r *http.Request) {
 	// Issue the gateway session alongside the OIDC code: the review console
 	// at /sso/review needs to know who the browser is, independent of the
 	// WeKnora JWT the SPA stores.
-	if err := g.setSessionCookie(w, SessionClaims{
+	if err := g.setSessionCookie(w, auth.SessionClaims{
 		UnionID: profile.UnionID,
 		Email:   email,
 		Name:    name,
@@ -241,10 +183,10 @@ func (g *Gateway) handleCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, target.String(), http.StatusFound)
 }
 
-func (g *Gateway) resolveProfile(r *http.Request, code string) (*Profile, error) {
+func (g *Gateway) resolveProfile(r *http.Request, code string) (*dingtalk.Profile, error) {
 	if g.cfg.MockUser != "" {
 		parts := strings.Split(g.cfg.MockUser, "|")
-		return &Profile{UnionID: parts[0], Email: parts[1], Name: parts[2], UserID: "mock-user"}, nil
+		return &dingtalk.Profile{UnionID: parts[0], Email: parts[1], Name: parts[2], UserID: "mock-user"}, nil
 	}
 
 	accessToken, err := g.dt.ExchangeCode(r.Context(), code)
@@ -280,7 +222,7 @@ func (g *Gateway) resolveProfile(r *http.Request, code string) (*Profile, error)
 //
 // "union" ignores the profile entirely and always keys on unionId. Use it when
 // the mailbox itself is known to be unstable (domain migrations, contractors).
-func (g *Gateway) resolveEmail(p *Profile) string {
+func (g *Gateway) resolveEmail(p *dingtalk.Profile) string {
 	if !strings.EqualFold(g.cfg.EmailStrategy, "union") {
 		if v := strings.TrimSpace(p.Email); v != "" {
 			return strings.ToLower(v)
@@ -329,7 +271,7 @@ func (g *Gateway) handleToken(w http.ResponseWriter, r *http.Request) {
 		"access_token": accessToken,
 		"id_token":     idToken,
 		"token_type":   "Bearer",
-		"expires_in":   int(tokenTTL.Seconds()),
+		"expires_in":   int(auth.TokenTTL.Seconds()),
 	})
 }
 
@@ -365,7 +307,7 @@ func (g *Gateway) handleJWKS(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
-func (g *Gateway) redirectWithError(w http.ResponseWriter, r *http.Request, state *StatePayload, code string) {
+func (g *Gateway) redirectWithError(w http.ResponseWriter, r *http.Request, state *auth.StatePayload, code string) {
 	target, err := url.Parse(state.RedirectURI)
 	if err != nil {
 		http.Error(w, "bad redirect_uri", http.StatusBadRequest)
@@ -439,8 +381,4 @@ func withLogging(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func (g *Gateway) String() string {
-	return fmt.Sprintf("gateway(public=%s internal=%s upstream=%s)", g.cfg.PublicBaseURL, g.cfg.InternalBaseURL, g.cfg.Upstream)
 }

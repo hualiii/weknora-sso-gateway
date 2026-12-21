@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"net/http"
@@ -6,13 +6,16 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"weknora-sso-gateway/internal/auth"
+	"weknora-sso-gateway/internal/config"
 )
 
-func newTestSigner(t *testing.T) *Signer {
+func newTestSigner(t *testing.T) *auth.Signer {
 	t.Helper()
-	signer, err := NewSigner(t.TempDir())
+	signer, err := auth.NewSigner(t.TempDir())
 	if err != nil {
-		t.Fatalf("NewSigner: %v", err)
+		t.Fatalf("auth.NewSigner: %v", err)
 	}
 	return signer
 }
@@ -20,7 +23,7 @@ func newTestSigner(t *testing.T) *Signer {
 func TestSessionRoundTrip(t *testing.T) {
 	signer := newTestSigner(t)
 
-	value, err := signer.SignSession(SessionClaims{UnionID: "u1", Email: "a@b.c", Name: "Alice"})
+	value, err := signer.SignSession(auth.SessionClaims{UnionID: "u1", Email: "a@b.c", Name: "Alice"})
 	if err != nil {
 		t.Fatalf("SignSession: %v", err)
 	}
@@ -39,7 +42,7 @@ func TestSessionRoundTrip(t *testing.T) {
 
 func TestSessionTamperAndExpiry(t *testing.T) {
 	signer := newTestSigner(t)
-	value, _ := signer.SignSession(SessionClaims{Email: "a@b.c"})
+	value, _ := signer.SignSession(auth.SessionClaims{Email: "a@b.c"})
 
 	t.Run("tampered payload rejected", func(t *testing.T) {
 		body, sig, _ := strings.Cut(value, ".")
@@ -50,7 +53,7 @@ func TestSessionTamperAndExpiry(t *testing.T) {
 	})
 
 	t.Run("expired rejected", func(t *testing.T) {
-		stale, err := signer.SignSession(SessionClaims{Email: "a@b.c", Expires: time.Now().Add(-time.Minute).Unix()})
+		stale, err := signer.SignSession(auth.SessionClaims{Email: "a@b.c", Expires: time.Now().Add(-time.Minute).Unix()})
 		if err != nil {
 			t.Fatalf("SignSession: %v", err)
 		}
@@ -74,16 +77,16 @@ func flipBase64Char(s string) string {
 
 func TestSessionCookieLifecycle(t *testing.T) {
 	signer := newTestSigner(t)
-	store, err := NewStore(t.TempDir())
+	store, err := auth.NewStore(t.TempDir())
 	if err != nil {
-		t.Fatalf("NewStore: %v", err)
+		t.Fatalf("auth.NewStore: %v", err)
 	}
-	g := &Gateway{cfg: &Config{}, store: store, signer: signer}
+	g := &Gateway{cfg: &config.Config{}, store: store, signer: signer}
 
 	mux := http.NewServeMux()
 	// Phase 1: issue the cookie like /sso/callback does.
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		claims := SessionClaims{UnionID: "u9", Email: "rev@corp.com", Name: "Reviewer"}
+		claims := auth.SessionClaims{UnionID: "u9", Email: "rev@corp.com", Name: "Reviewer"}
 		if err := g.setSessionCookie(w, claims); err != nil {
 			t.Errorf("setSessionCookie: %v", err)
 		}
@@ -139,9 +142,9 @@ func TestBearerBootstrap(t *testing.T) {
 	}))
 	defer up.Close()
 
-	store, _ := NewStore(t.TempDir())
+	store, _ := auth.NewStore(t.TempDir())
 	g := &Gateway{
-		cfg:    &Config{Upstream: up.URL},
+		cfg:    &config.Config{Upstream: up.URL},
 		store:  store,
 		signer: newTestSigner(t),
 	}

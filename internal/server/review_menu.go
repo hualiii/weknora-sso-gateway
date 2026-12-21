@@ -1,4 +1,4 @@
-package main
+package server
 
 // reviewMenuCSS + reviewMenuJS are injected into every proxied WeKnora page
 // (same channel as hideLoginCSS / oidcOriginHook in proxy.go). They add two

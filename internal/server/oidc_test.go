@@ -1,15 +1,17 @@
-package main
+package server
 
 import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"weknora-sso-gateway/internal/config"
 )
 
 // The redirect_uri WeKnora sends points at the native frontend (port 80),
 // not at the gateway (:8081). The check must therefore compare hosts only.
 func TestRedirectAllowed(t *testing.T) {
-	g := &Gateway{cfg: &Config{AllowedRedirectHosts: []string{"192.168.10.38"}}}
+	g := &Gateway{cfg: &config.Config{AllowedRedirectHosts: []string{"192.168.10.38"}}}
 
 	allowed := []string{
 		"http://192.168.10.38/api/v1/auth/oidc/callback",
@@ -40,7 +42,7 @@ func TestRedirectAllowed(t *testing.T) {
 }
 
 func TestRedirectAllowedWildcard(t *testing.T) {
-	g := &Gateway{cfg: &Config{AllowedRedirectHosts: []string{"*.example.com"}}}
+	g := &Gateway{cfg: &config.Config{AllowedRedirectHosts: []string{"*.example.com"}}}
 
 	if !g.redirectAllowed("http://a.example.com/cb") {
 		t.Error("subdomain should be allowed")
@@ -57,7 +59,7 @@ func TestRedirectAllowedWildcard(t *testing.T) {
 // same install works at 127.0.0.1:8080, localhost:8088 or whatever address the
 // page was opened from. Unknown hosts must fall back to PUBLIC_BASE_URL.
 func TestCallbackForFollowsRequestOrigin(t *testing.T) {
-	g := &Gateway{cfg: &Config{
+	g := &Gateway{cfg: &config.Config{
 		PublicBaseURL:        "http://192.168.23.128:8080",
 		AllowedRedirectHosts: []string{"localhost", "127.0.0.1", "192.168.23.128"},
 	}}

@@ -1,9 +1,10 @@
-package main
+package server
 
 import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,10 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"weknora-sso-gateway/internal/auth"
+	"weknora-sso-gateway/internal/dingtalk"
+	"weknora-sso-gateway/internal/reviewstore"
 )
 
 // ingestionMatch describes a request the review feature holds back.
@@ -97,7 +102,7 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 
 	// Spool first: every decision below needs the bytes, and pass-through
 	// cases get them back via the restore hook.
-	finalize, restore, spoolPath, overLimit, err := g.review.spoolBody(r)
+	finalize, restore, spoolPath, overLimit, err := g.review.SpoolBody(r)
 	if err != nil {
 		log.Printf("review: spool failed for %s: %v", r.URL.Path, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
@@ -172,23 +177,23 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 
-	item := &ReviewItem{
-		KBID:          kbID,
-		KBName:        kb.Name,
-		KBType:        kb.Type,
-		Method:        r.Method,
-		Path:          r.URL.Path,
-		Query:         r.URL.RawQuery,
-		ContentType:   r.Header.Get("Content-Type"),
-		AuthHeader:    auth,
-		TenantID:      firstNonEmpty(r.Header.Get("X-Tenant-ID"), kb.TenantID),
-		BodyFile:      bodyFile,
-		BodySize:      bodySize,
-		Title:         title,
-		ContentHash:   contentHash,
-		UploaderID:    uploader.ID,
-		UploaderEmail: uploader.Email,
-		UploaderName:  uploader.Name,
+	item := &reviewstore.ReviewItem{
+		KBID:           kbID,
+		KBName:         kb.Name,
+		KBType:         kb.Type,
+		Method:         r.Method,
+		Path:           r.URL.Path,
+		Query:          r.URL.RawQuery,
+		ContentType:    r.Header.Get("Content-Type"),
+		AuthHeader:     auth,
+		TenantID:       firstNonEmpty(r.Header.Get("X-Tenant-ID"), kb.TenantID),
+		BodyFile:       bodyFile,
+		BodySize:       bodySize,
+		Title:          title,
+		ContentHash:    contentHash,
+		UploaderID:     uploader.ID,
+		UploaderEmail:  uploader.Email,
+		UploaderName:   uploader.Name,
 		ReviewerEmails: reviewerEmails,
 		ReviewerNames:  reviewerNames,
 	}
@@ -250,19 +255,19 @@ const gwReviewIDPrefix = "gw-review-"
 // syntheticPollRow maps a held item's state onto the panel's parse_status
 // vocabulary: pending keeps the row "parsing" (a calm spinner), approval
 // finishes it green, rejection/expiry surfaces why in error_message.
-func (g *Gateway) syntheticPollRow(item *ReviewItem) map[string]any {
+func (g *Gateway) syntheticPollRow(item *reviewstore.ReviewItem) map[string]any {
 	row := map[string]any{
 		"id":           gwReviewIDPrefix + item.ID,
 		"file_name":    item.Title,
 		"parse_status": "pending",
 	}
 	switch item.Status {
-	case ReviewApproved:
+	case reviewstore.ReviewApproved:
 		row["parse_status"] = "completed"
-	case ReviewRejected:
+	case reviewstore.ReviewRejected:
 		row["parse_status"] = "cancelled"
 		row["error_message"] = "审核未通过：" + item.LastError
-	case ReviewExpired:
+	case reviewstore.ReviewExpired:
 		row["parse_status"] = "failed"
 		row["error_message"] = "等待审批超时（登录凭证失效），请重新上传"
 	}
@@ -388,14 +393,14 @@ func firstFilePart(f *os.File, contentType string) *multipart.Part {
 	}
 }
 
-func displayTitle(item *ReviewItem) string {
+func displayTitle(item *reviewstore.ReviewItem) string {
 	if item.Title != "" {
 		return fmt.Sprintf("《%s》", item.Title)
 	}
 	return "上传内容"
 }
 
-func kbLabel(item *ReviewItem) string {
+func kbLabel(item *reviewstore.ReviewItem) string {
 	if item.KBName != "" {
 		return fmt.Sprintf("「%s」", item.KBName)
 	}
@@ -404,7 +409,7 @@ func kbLabel(item *ReviewItem) string {
 
 // reviewerLabel renders the resolved space owners for display. Long lists
 // collapse to the first two names plus a count.
-func reviewerLabel(item *ReviewItem) string {
+func reviewerLabel(item *reviewstore.ReviewItem) string {
 	names := make([]string, 0, len(item.ReviewerNames))
 	for _, n := range item.ReviewerNames {
 		if strings.TrimSpace(n) != "" {
@@ -623,7 +628,7 @@ func (g *Gateway) upstreamGet(ctx context.Context, auth, tenantID, urlPath strin
 		return resp.StatusCode, false
 	}
 	if json.Unmarshal(raw, out) != nil {
-		log.Printf("review: upstream get %s returned undecodable body (status %d): %s", urlPath, resp.StatusCode, truncate(string(raw), 200))
+		log.Printf("review: upstream get %s returned undecodable body (status %d): %s", urlPath, resp.StatusCode, dingtalk.Truncate(string(raw), 200))
 		return resp.StatusCode, false
 	}
 	return resp.StatusCode, true
@@ -643,7 +648,7 @@ var upstreamClient = &http.Client{Timeout: 10 * time.Minute}
 func (g *Gateway) RefreshPendingReviewers() {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	for _, item := range g.review.List(ReviewPending) {
+	for _, item := range g.review.List(reviewstore.ReviewPending) {
 		if item.TenantID == "" {
 			continue
 		}
@@ -659,7 +664,7 @@ func (g *Gateway) RefreshPendingReviewers() {
 
 // canDecide reports whether a session may act on an item: any of the
 // resolved space owners, or anyone on the REVIEW_ADMINS list.
-func (g *Gateway) canDecide(sess *SessionClaims, item *ReviewItem) bool {
+func (g *Gateway) canDecide(sess *auth.SessionClaims, item *reviewstore.ReviewItem) bool {
 	if item.IsReviewer(sess.Email) {
 		return true
 	}
@@ -675,7 +680,7 @@ func (g *Gateway) canDecide(sess *SessionClaims, item *ReviewItem) bool {
 // ApproveItem replays the held request against the upstream with the
 // uploader's captured credentials. On success the upload enters WeKnora
 // exactly as it would have without the gateway in the middle.
-func (g *Gateway) ApproveItem(sess *SessionClaims, id string) (bool, string) {
+func (g *Gateway) ApproveItem(sess *auth.SessionClaims, id string) (bool, string) {
 	item := g.review.Get(id)
 	if item == nil {
 		return false, "条目不存在或已处理"
@@ -687,7 +692,7 @@ func (g *Gateway) ApproveItem(sess *SessionClaims, id string) (bool, string) {
 }
 
 // RejectItem drops the held request and notifies the uploader via DingTalk.
-func (g *Gateway) RejectItem(sess *SessionClaims, id, reason string) (bool, string) {
+func (g *Gateway) RejectItem(sess *auth.SessionClaims, id, reason string) (bool, string) {
 	item := g.review.Get(id)
 	if item == nil {
 		return false, "条目不存在或已处理"
@@ -724,7 +729,7 @@ func (g *Gateway) decideApprove(id, actor string) (bool, string) {
 
 	if ok {
 		item.DecidedBy = actor
-		g.review.Finish(id, ReviewApproved, "")
+		g.review.Finish(id, reviewstore.ReviewApproved, "")
 		log.Printf("review: approved id=%s title=%q by=%s", id, item.Title, actor)
 		g.notifyResultAsync(item, true, "")
 		return true, ""
@@ -732,7 +737,7 @@ func (g *Gateway) decideApprove(id, actor string) (bool, string) {
 
 	if isAuthError(replayErr) {
 		item.DecidedBy = actor
-		g.review.Finish(id, ReviewExpired, "上传者登录凭证已过期")
+		g.review.Finish(id, reviewstore.ReviewExpired, "上传者登录凭证已过期")
 		expired := fmt.Sprintf(
 			"### ⚠️ 审批超时\n\n**%s** 因长时间未完成审核已过期（登录凭证失效）\n\n"+
 				"**知识库**：%s\n\n---\n\n<font color=#999999>请重新上传</font>",
@@ -753,7 +758,7 @@ func (g *Gateway) decideReject(id, reason, actor string) (bool, string) {
 	}
 
 	item.DecidedBy = actor
-	g.review.Finish(id, ReviewRejected, reason)
+	g.review.Finish(id, reviewstore.ReviewRejected, reason)
 	log.Printf("review: rejected id=%s title=%q by=%s reason=%q", id, item.Title, actor, reason)
 
 	text := fmt.Sprintf("您上传的「%s」未通过知识库%s审核，未入库。", displayTitle(item), kbLabel(item))
@@ -765,7 +770,7 @@ func (g *Gateway) decideReject(id, reason, actor string) (bool, string) {
 }
 
 // replay rebuilds and sends the original request.
-func (g *Gateway) replay(item *ReviewItem) (bool, error) {
+func (g *Gateway) replay(item *reviewstore.ReviewItem) (bool, error) {
 	f, err := g.review.OpenBody(item)
 	if err != nil {
 		return false, fmt.Errorf("暂存文件已丢失: %w", err)
@@ -811,7 +816,7 @@ func isAuthError(err error) bool {
 
 // notifyResultAsync sends the uploader the decision receipt: approved and
 // ingested, or rejected with the reason. Best effort like every push.
-func (g *Gateway) notifyResultAsync(item *ReviewItem, approved bool, reason string) {
+func (g *Gateway) notifyResultAsync(item *reviewstore.ReviewItem, approved bool, reason string) {
 	if !approved && reason == "" {
 		reason = "未填写"
 	}
@@ -821,7 +826,7 @@ func (g *Gateway) notifyResultAsync(item *ReviewItem, approved bool, reason stri
 
 // resultMarkdown renders the receipt card. Rejection always surfaces the
 // reason prominently.
-func resultMarkdown(item *ReviewItem, approved bool, reason string) (string, string) {
+func resultMarkdown(item *reviewstore.ReviewItem, approved bool, reason string) (string, string) {
 	now := time.Now().Format("2006-01-02 15:04")
 	if approved {
 		md := fmt.Sprintf(
@@ -842,7 +847,7 @@ func resultMarkdown(item *ReviewItem, approved bool, reason string) (string, str
 // notifyUploaderAsync maps the uploader's email back to a DingTalk unionId and
 // sends the receipt via the robot chat (work-notification fallback). Best
 // effort: notification failures are logged, never surfaced to the reviewer.
-func (g *Gateway) notifyUploaderAsync(item *ReviewItem, title, markdown string) {
+func (g *Gateway) notifyUploaderAsync(item *reviewstore.ReviewItem, title, markdown string) {
 	if g.dt == nil || g.cfg.DingTalkAgentID == "" {
 		log.Printf("review: skip notification for %s (agent_id unset or mock mode)", item.UploaderEmail)
 		return
@@ -853,7 +858,7 @@ func (g *Gateway) notifyUploaderAsync(item *ReviewItem, title, markdown string) 
 			log.Printf("review: no unionId bound for uploader %s, notification skipped", item.UploaderEmail)
 			return
 		}
-		if err := g.pushDingTalk(unionID, title, markdown, nil, plainText(markdown)); err != nil {
+		if err := g.pushDingTalk(unionID, title, markdown, nil, dingtalk.PlainText(markdown)); err != nil {
 			log.Printf("review: dingtalk notify failed for %s: %v", item.UploaderEmail, err)
 		}
 	}()
@@ -885,7 +890,7 @@ func (g *Gateway) pushDingTalk(unionID, title, markdown string, buttons [][2]str
 // submission details plus one-tap 通过/拒绝 buttons linking to a signed
 // approval page personalized with the recipient's email. Best effort, fire
 // and forget.
-func (g *Gateway) notifyReviewerCard(item *ReviewItem) {
+func (g *Gateway) notifyReviewerCard(item *reviewstore.ReviewItem) {
 	if g.dt == nil || g.cfg.DingTalkAgentID == "" || len(item.ReviewerEmails) == 0 {
 		return
 	}
@@ -928,7 +933,7 @@ func (g *Gateway) notifyReviewerCard(item *ReviewItem) {
 
 // broadcastHold mirrors the pending submission into a group robot webhook
 // (read-only visibility). Fire and forget.
-func (g *Gateway) broadcastHold(item *ReviewItem) {
+func (g *Gateway) broadcastHold(item *reviewstore.ReviewItem) {
 	if g.cfg.ReviewBotWebhook == "" {
 		return
 	}
@@ -943,7 +948,7 @@ func (g *Gateway) broadcastHold(item *ReviewItem) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := NotifyWebhook(ctx, g.cfg.ReviewBotWebhook, "文档审批提醒", lines); err != nil {
+		if err := dingtalk.NotifyWebhook(ctx, g.cfg.ReviewBotWebhook, "文档审批提醒", lines); err != nil {
 			log.Printf("review: group broadcast failed: %v", err)
 		}
 	}()
@@ -972,7 +977,7 @@ func (g *Gateway) actionTokenSig(itemID, act string, exp int64, actor string) st
 	if actor != "" {
 		body += "|" + actor
 	}
-	return b64(g.signer.mac(body))
+	return base64.RawURLEncoding.EncodeToString(g.signer.MAC(body))
 }
 
 // verifyActionToken checks act validity, expiry and signature. "view" is the
@@ -991,7 +996,7 @@ func (g *Gateway) verifyActionToken(itemID, act string, exp int64, actor, sig st
 
 // approveURL builds the one-tap approval link embedded in the DingTalk card.
 // actor is the owner email the card is addressed to, signed into the token.
-func (g *Gateway) approveURL(item *ReviewItem, act, actor string) string {
+func (g *Gateway) approveURL(item *reviewstore.ReviewItem, act, actor string) string {
 	exp := time.Now().Add(g.cfg.ReviewTokenTTL).Unix()
 	sig := g.actionTokenSig(item.ID, act, exp, actor)
 	u := fmt.Sprintf("%s/sso/approve?item=%s&act=%s&exp=%d&sig=%s",

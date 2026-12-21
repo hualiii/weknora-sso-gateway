@@ -1,15 +1,13 @@
-package main
+package server
 
 import (
 	"context"
-	"crypto/hmac"
-	"encoding/base64"
-	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"time"
+
+	"weknora-sso-gateway/internal/auth"
 )
 
 // gwSessionCookie is the browser session the gateway issues after a successful
@@ -18,61 +16,9 @@ import (
 // means the gateway never has to understand WeKnora's HS256 tokens.
 const gwSessionCookie = "gw_session"
 
-// gwSessionTTL deliberately matches a working day. Reviewers re-login through
-// DingTalk at most twice a day; approvals themselves never depend on this
-// cookie because the replay uses the uploader's captured credentials.
-const gwSessionTTL = 12 * time.Hour
-
-// SessionClaims is the signed payload inside gw_session. The email is the same
-// value WeKnora stores in users.email (resolveEmail), which is what lets the
-// review page match the browser against the KB creator resolved from the
-// tenant member list.
-type SessionClaims struct {
-	UnionID string `json:"u"`
-	Email   string `json:"e"`
-	Name    string `json:"n"`
-	Expires int64  `json:"x"`
-}
-
-func (s *Signer) SignSession(c SessionClaims) (string, error) {
-	if c.Expires == 0 {
-		c.Expires = time.Now().Add(gwSessionTTL).Unix()
-	}
-	raw, err := json.Marshal(c)
-	if err != nil {
-		return "", err
-	}
-	body := b64(raw)
-	return body + "." + b64(s.mac(body)), nil
-}
-
-// VerifySession checks signature and expiry. Structurally identical to
-// VerifyState but with a different lifetime, so the two stay separate types.
-func (s *Signer) VerifySession(value string) (*SessionClaims, error) {
-	parts := strings.Split(value, ".")
-	if len(parts) != 2 {
-		return nil, fmt.Errorf("malformed session")
-	}
-	if !hmac.Equal([]byte(parts[1]), []byte(b64(s.mac(parts[0])))) {
-		return nil, fmt.Errorf("session signature mismatch")
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		return nil, fmt.Errorf("session decode failed: %w", err)
-	}
-	var c SessionClaims
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, fmt.Errorf("session parse failed: %w", err)
-	}
-	if time.Now().Unix() > c.Expires {
-		return nil, fmt.Errorf("session expired")
-	}
-	return &c, nil
-}
-
 // sessionFrom extracts the gateway session from the request cookies, or nil
 // when absent/invalid.
-func (g *Gateway) sessionFrom(r *http.Request) *SessionClaims {
+func (g *Gateway) sessionFrom(r *http.Request) *auth.SessionClaims {
 	cookie, err := r.Cookie(gwSessionCookie)
 	if err != nil || cookie.Value == "" {
 		return nil
@@ -85,7 +31,7 @@ func (g *Gateway) sessionFrom(r *http.Request) *SessionClaims {
 }
 
 // setSessionCookie issues a fresh session on the response.
-func (g *Gateway) setSessionCookie(w http.ResponseWriter, claims SessionClaims) error {
+func (g *Gateway) setSessionCookie(w http.ResponseWriter, claims auth.SessionClaims) error {
 	value, err := g.signer.SignSession(claims)
 	if err != nil {
 		return err
@@ -96,21 +42,21 @@ func (g *Gateway) setSessionCookie(w http.ResponseWriter, claims SessionClaims) 
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(gwSessionTTL.Seconds()),
+		MaxAge:   int(auth.SessionTTL.Seconds()),
 	})
 	return nil
 }
 
-// sessionKey carries the resolved SessionClaims through the request context
-// so handlers never need to re-read cookies (a bootstrapped session lives
-// only in the response until the browser sends it back).
+// sessionKey carries the resolved auth.SessionClaims through the request
+// context so handlers never need to re-read cookies (a bootstrapped session
+// lives only in the response until the browser sends it back).
 type ctxKey int
 
 const sessionCtxKey ctxKey = 0
 
 // sessionOf returns the claims withSession resolved for this request.
-func sessionOf(r *http.Request) *SessionClaims {
-	sess, _ := r.Context().Value(sessionCtxKey).(*SessionClaims)
+func sessionOf(r *http.Request) *auth.SessionClaims {
+	sess, _ := r.Context().Value(sessionCtxKey).(*auth.SessionClaims)
 	return sess
 }
 
@@ -146,18 +92,18 @@ func (g *Gateway) withSession(next http.HandlerFunc) http.HandlerFunc {
 // bootstrapSession validates the caller's WeKnora Bearer token upstream and,
 // when it checks out, issues the gateway session cookie. Returns the freshly
 // minted claims, or nil when there is no token or it does not validate.
-func (g *Gateway) bootstrapSession(w http.ResponseWriter, r *http.Request) *SessionClaims {
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+func (g *Gateway) bootstrapSession(w http.ResponseWriter, r *http.Request) *auth.SessionClaims {
+	bearer := r.Header.Get("Authorization")
+	if !strings.HasPrefix(strings.ToLower(bearer), "bearer ") {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	status, uploader := g.fetchUploader(ctx, auth)
+	status, uploader := g.fetchUploader(ctx, bearer)
 	if status != http.StatusOK || uploader.Email == "" {
 		return nil
 	}
-	claims := SessionClaims{
+	claims := auth.SessionClaims{
 		Email: uploader.Email,
 		Name:  uploader.Name,
 	}

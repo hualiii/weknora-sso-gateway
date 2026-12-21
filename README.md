@@ -21,8 +21,8 @@ WeKnora 内置了标准 OIDC 客户端。这个网关对外假装成一个 OIDC 
 前置：该环境对应的 WeKnora 全栈已在运行（前端 nginx、后端 app）。
 
 ```bash
-cd /Users/qhl/Desktop/weknora-sso-gateway
-go build -o gw .
+cd /path/to/weknora-sso-gateway
+go build -o gw ./cmd/sso-gateway
 
 ENV=local ./run.sh     # 本地环境（默认）
 ENV=dev   ./run.sh     # 开发环境
@@ -40,6 +40,22 @@ ENV=test  ./run.sh     # 测试环境
 
 > 这三份文件按环境隔离。**不要把某个环境的 `data/` 复制到另一个环境**，
 > 否则旧 token 会在新环境生效、unionId 绑定关系也会串。
+
+## 目录结构
+
+```
+cmd/sso-gateway/          入口 main.go（进程启动、装配、启动日志）
+internal/
+  config/                 环境变量配置（LoadConfig）
+  dingtalk/               钉钉客户端（认证、通讯录、工作通知/机器人/卡片）
+  auth/                   授权码/令牌存储（Store）、id_token 签名器（Signer）、会话凭证
+  reviewstore/            审核条目持久化（JSON 元数据 + 上传 spool 文件）
+  creds/                  上游 token 捕获存储（登录/回调/刷新流量被动采集）
+  server/                 HTTP 网关本体：OIDC 端点、反向代理、审核流程、页面
+```
+
+依赖方向：server → auth / reviewstore / creds / dingtalk / config；
+reviewstore 仅依赖 auth（随机 ID 生成）；config、auth 为叶子包。
 
 ## 端点
 

@@ -1,4 +1,4 @@
-package main
+package auth
 
 import (
 	"crypto/rand"
@@ -13,7 +13,7 @@ import (
 
 const (
 	codeTTL  = 60 * time.Second
-	tokenTTL = 5 * time.Minute
+	TokenTTL = 5 * time.Minute
 )
 
 // Grant is the identity handed from /sso/callback to /sso/token, then from
@@ -78,7 +78,7 @@ func (s *Store) janitor() {
 
 // IssueCode creates the single-use code WeKnora will exchange at /sso/token.
 func (s *Store) IssueCode(g *Grant) (string, error) {
-	code, err := randomToken()
+	code, err := RandomToken()
 	if err != nil {
 		return "", err
 	}
@@ -106,12 +106,12 @@ func (s *Store) ConsumeCode(code string) *Grant {
 }
 
 func (s *Store) IssueToken(g *Grant) (string, error) {
-	token, err := randomToken()
+	token, err := RandomToken()
 	if err != nil {
 		return "", err
 	}
 	copy := *g
-	copy.ExpiresAt = time.Now().Add(tokenTTL)
+	copy.ExpiresAt = time.Now().Add(TokenTTL)
 	s.mu.Lock()
 	s.tokens[token] = &copy
 	s.mu.Unlock()
@@ -174,7 +174,7 @@ func (s *Store) persistLocked() {
 	_ = os.Rename(tmp, s.identityPath)
 }
 
-func randomToken() (string, error) {
+func RandomToken() (string, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err

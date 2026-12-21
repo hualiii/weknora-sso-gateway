@@ -1,4 +1,4 @@
-package main
+package config
 
 import (
 	"fmt"
@@ -117,7 +117,7 @@ type Config struct {
 	ReviewReplayRefresh bool
 }
 
-func loadConfig() (*Config, error) {
+func LoadConfig() (*Config, error) {
 	envName := env("ENV", "local")
 
 	cfg := &Config{

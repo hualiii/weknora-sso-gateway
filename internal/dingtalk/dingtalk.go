@@ -1,4 +1,4 @@
-package main
+package dingtalk
 
 import (
 	"bytes"
@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"weknora-sso-gateway/internal/config"
 )
 
 const (
@@ -30,7 +32,7 @@ type DingTalk struct {
 	corpExpiry time.Time
 }
 
-func NewDingTalk(cfg *Config) *DingTalk {
+func NewDingTalk(cfg *config.Config) *DingTalk {
 	return &DingTalk{
 		appKey:    cfg.DingTalkAppKey,
 		appSecret: cfg.DingTalkAppSecret,
@@ -345,7 +347,7 @@ func (d *DingTalk) NotifyCard(ctx context.Context, agentID, unionID, title, mark
 
 	card := map[string]any{
 		"title":           title,
-		"text":            plainText(markdown),
+		"text":            PlainText(markdown),
 		"markdown":        markdown,
 		"btn_orientation": "1",
 	}
@@ -427,7 +429,7 @@ func NotifyWebhook(ctx context.Context, webhook, title string, lines []string) e
 		ErrMsg  string `json:"errmsg"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return fmt.Errorf("webhook decode failed: %w (body=%s)", err, truncate(string(raw), 200))
+		return fmt.Errorf("webhook decode failed: %w (body=%s)", err, Truncate(string(raw), 200))
 	}
 	if out.ErrCode != 0 {
 		return fmt.Errorf("webhook push failed: errcode=%d errmsg=%s", out.ErrCode, out.ErrMsg)
@@ -450,24 +452,24 @@ func (d *DingTalk) doJSON(req *http.Request, out any) error {
 		return fmt.Errorf("dingtalk read failed: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("dingtalk http %d: %s", resp.StatusCode, truncate(string(raw), 300))
+		return fmt.Errorf("dingtalk http %d: %s", resp.StatusCode, Truncate(string(raw), 300))
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("dingtalk decode failed: %w (body=%s)", err, truncate(string(raw), 300))
+		return fmt.Errorf("dingtalk decode failed: %w (body=%s)", err, Truncate(string(raw), 300))
 	}
 	return nil
 }
 
-// plainText strips markdown emphasis and collapses whitespace for the short
+// PlainText strips markdown emphasis and collapses whitespace for the short
 // preview (`text`) field of the action_card.
-func plainText(md string) string {
+func PlainText(md string) string {
 	s := strings.ReplaceAll(md, "**", "")
 	s = strings.ReplaceAll(s, "\n\n", "\n")
 	s = strings.ReplaceAll(s, "\n", " ")
 	return strings.TrimSpace(s)
 }
 
-func truncate(s string, n int) string {
+func Truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}

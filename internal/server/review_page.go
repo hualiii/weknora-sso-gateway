@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"encoding/json"
@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"weknora-sso-gateway/internal/reviewstore"
 )
 
 // reviewPageHTML is the reviewer console served at /sso/review. Single file,
@@ -193,8 +195,8 @@ func (g *Gateway) handleReviewItems(w http.ResponseWriter, r *http.Request) {
 	}
 
 	all := g.review.List("")
-	items := make([]*ReviewItem, 0)
-	mine := make([]*ReviewItem, 0)
+	items := make([]*reviewstore.ReviewItem, 0)
+	mine := make([]*reviewstore.ReviewItem, 0)
 	pendingForMe := 0
 	for _, item := range all {
 		if item.UploaderEmail != "" && item.UploaderEmail == email {
@@ -203,7 +205,7 @@ func (g *Gateway) handleReviewItems(w http.ResponseWriter, r *http.Request) {
 		canSee := isAdmin || !item.HasReviewer() || item.IsReviewer(email)
 		if canSee {
 			items = append(items, item)
-			if item.Status == ReviewPending && g.canDecide(sess, item) {
+			if item.Status == reviewstore.ReviewPending && g.canDecide(sess, item) {
 				pendingForMe++
 			}
 		}
@@ -212,12 +214,12 @@ func (g *Gateway) handleReviewItems(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data": map[string]any{
-			"me":            map[string]string{"email": sess.Email, "name": sess.Name},
-			"admin_view":    isAdmin,
-			"can_review":    isAdmin || pendingForMe > 0,
+			"me":             map[string]string{"email": sess.Email, "name": sess.Name},
+			"admin_view":     isAdmin,
+			"can_review":     isAdmin || pendingForMe > 0,
 			"pending_for_me": pendingForMe,
-			"items":         items,
-			"mine":          mine,
+			"items":          items,
+			"mine":           mine,
 		},
 	})
 }
@@ -272,7 +274,7 @@ func (g *Gateway) handleReviewItemAction(w http.ResponseWriter, r *http.Request)
 // Content-Type lets the browser preview text/markdown/images inline. The
 // DingTalk card uses inline so the file previews right in the chat; the web
 // dialog downloads it as an attachment.
-func (g *Gateway) serveSpool(w http.ResponseWriter, r *http.Request, item *ReviewItem, inline bool) {
+func (g *Gateway) serveSpool(w http.ResponseWriter, r *http.Request, item *reviewstore.ReviewItem, inline bool) {
 	f, err := g.review.OpenBody(item)
 	if err != nil {
 		http.Error(w, "暂存文件已不存在", http.StatusNotFound)

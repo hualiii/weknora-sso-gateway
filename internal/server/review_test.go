@@ -1,9 +1,9 @@
-package main
+package server
 
 import (
 	"encoding/base64"
-	"fmt"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +13,12 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"weknora-sso-gateway/internal/auth"
+	"weknora-sso-gateway/internal/config"
+	"weknora-sso-gateway/internal/creds"
+	"weknora-sso-gateway/internal/dingtalk"
+	"weknora-sso-gateway/internal/reviewstore"
 )
 
 // recordedRequest is what the fake upstream saw.
@@ -93,20 +99,20 @@ func newUpstreamRecorder(t *testing.T) *upstreamRecorder {
 }
 
 // newReviewGateway wires a Gateway around an upstream recorder.
-func newReviewGateway(t *testing.T) (*Gateway, *ReviewStore, *upstreamRecorder) {
+func newReviewGateway(t *testing.T) (*Gateway, *reviewstore.ReviewStore, *upstreamRecorder) {
 	t.Helper()
 	up := newUpstreamRecorder(t)
 
-	store, err := NewStore(t.TempDir())
+	store, err := auth.NewStore(t.TempDir())
 	if err != nil {
-		t.Fatalf("NewStore: %v", err)
+		t.Fatalf("auth.NewStore: %v", err)
 	}
-	reviews, err := NewReviewStore(t.TempDir(), 200, 30)
+	reviews, err := reviewstore.NewReviewStore(t.TempDir(), 200, 30)
 	if err != nil {
-		t.Fatalf("NewReviewStore: %v", err)
+		t.Fatalf("reviewstore.NewReviewStore: %v", err)
 	}
 	g := &Gateway{
-		cfg: &Config{
+		cfg: &config.Config{
 			ReviewEnabled:   true,
 			ReviewMaxBodyMB: 200,
 			ReviewAdmins:    []string{"boss@corp.com"},
@@ -123,7 +129,7 @@ func newReviewGateway(t *testing.T) (*Gateway, *ReviewStore, *upstreamRecorder) 
 
 func newTestSession(t *testing.T, g *Gateway, email string) *http.Cookie {
 	t.Helper()
-	value, err := g.signer.SignSession(SessionClaims{UnionID: "u", Email: email, Name: email})
+	value, err := g.signer.SignSession(auth.SessionClaims{UnionID: "u", Email: email, Name: email})
 	if err != nil {
 		t.Fatalf("SignSession: %v", err)
 	}
@@ -168,18 +174,18 @@ func TestShouldIntercept(t *testing.T) {
 	}
 
 	passthrough := []string{
-		"GET /api/v1/knowledge-bases/kb-1/knowledge",                       // list
-		"POST /api/v1/knowledge-bases/kb-1/knowledge/kid-9/reparse",        // retry of ingested doc
-		"POST /api/v1/knowledge-bases/kb-1/knowledge/batch-reparse",        // batch retry
-		"PUT /api/v1/knowledge-bases/kb-1/faq/entries/entry-1",             // faq edit
-		"PATCH /api/v1/knowledge-bases/kb-1/faq/entries",                   // faq batch edit
-		"DELETE /api/v1/knowledge-bases/kb-1/knowledge/kid-9",              // delete
-		"POST /api/v1/knowledge-bases/kb-1/faq/entries/entry-1/similar",    // faq edit
-		"POST /api/v1/knowledge-bases/kb-1/wiki/pages/p1/revert",           // wiki revert
-		"POST /api/v1/auth/login",                                          // unrelated
-		"POST /api/v1/knowledge-bases/kb-1/knowledge/file/rename",          // not a real route
-		"POST /api/v1/knowledge-bases/kb-1/knowledge/folders",              // folder ops
-		"POST /api/v1/knowledgebase/kb-1/wiki/folders",                     // folder ops
+		"GET /api/v1/knowledge-bases/kb-1/knowledge",                    // list
+		"POST /api/v1/knowledge-bases/kb-1/knowledge/kid-9/reparse",     // retry of ingested doc
+		"POST /api/v1/knowledge-bases/kb-1/knowledge/batch-reparse",     // batch retry
+		"PUT /api/v1/knowledge-bases/kb-1/faq/entries/entry-1",          // faq edit
+		"PATCH /api/v1/knowledge-bases/kb-1/faq/entries",                // faq batch edit
+		"DELETE /api/v1/knowledge-bases/kb-1/knowledge/kid-9",           // delete
+		"POST /api/v1/knowledge-bases/kb-1/faq/entries/entry-1/similar", // faq edit
+		"POST /api/v1/knowledge-bases/kb-1/wiki/pages/p1/revert",        // wiki revert
+		"POST /api/v1/auth/login",                                       // unrelated
+		"POST /api/v1/knowledge-bases/kb-1/knowledge/file/rename",       // not a real route
+		"POST /api/v1/knowledge-bases/kb-1/knowledge/folders",           // folder ops
+		"POST /api/v1/knowledgebase/kb-1/wiki/folders",                  // folder ops
 	}
 	for _, spec := range passthrough {
 		parts := strings.SplitN(spec, " ", 2)
@@ -204,7 +210,7 @@ func TestInterceptHoldsFileUpload(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	var resp struct {
-		Success bool `json:"success"`
+		Success bool   `json:"success"`
 		Code    string `json:"code"`
 		Data    struct {
 			ID          string `json:"id"`
@@ -226,7 +232,7 @@ func TestInterceptHoldsFileUpload(t *testing.T) {
 		t.Errorf("synthetic id missing: %+v", resp.Data)
 	}
 
-	items := reviews.List(ReviewPending)
+	items := reviews.List(reviewstore.ReviewPending)
 	if len(items) != 1 {
 		t.Fatalf("pending items = %d, want 1", len(items))
 	}
@@ -296,7 +302,7 @@ func TestManualDraftPassesThroughPublishHeld(t *testing.T) {
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("publish must be held, got %d", rec2.Code)
 	}
-	if len(reviews.List(ReviewPending)) != 1 {
+	if len(reviews.List(reviewstore.ReviewPending)) != 1 {
 		t.Errorf("publish must create exactly one item")
 	}
 }
@@ -311,7 +317,7 @@ func TestLegacyManualUpdateResolvesKB(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("legacy publish must be held, got %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 	if item.KBID != "kb-1" || item.Title != "旧版手册" {
 		t.Errorf("legacy resolution wrong: %+v", item)
 	}
@@ -332,7 +338,7 @@ func TestApproveReplaysOriginalRequest(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("publish update must be held, got %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 
 	cookie := newTestSession(t, g, "alice@corp.com")
 	httpReq := httptest.NewRequest("POST", "/sso/review/api/items/"+item.ID+"/approve", nil)
@@ -342,7 +348,7 @@ func TestApproveReplaysOriginalRequest(t *testing.T) {
 		t.Fatalf("approve failed: %s", msg)
 	}
 
-	if got := reviews.Get(item.ID); got.Status != ReviewApproved {
+	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewApproved {
 		t.Errorf("status = %s, want approved", got.Status)
 	}
 	if _, err := os.Stat(item.BodyFile); !os.IsNotExist(err) {
@@ -372,7 +378,7 @@ func TestApproveWithDeadTokenExpires(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("url import must be held, got %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 
 	// Point the gateway at a 401-ing upstream for the replay only: swap
 	// Upstream to a stub that always 401s on ingestion paths.
@@ -397,7 +403,7 @@ func TestApproveWithDeadTokenExpires(t *testing.T) {
 	if !strings.Contains(msg, "过期") {
 		t.Errorf("message should mention expiry: %s", msg)
 	}
-	if got := reviews.Get(item.ID); got.Status != ReviewExpired {
+	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewExpired {
 		t.Errorf("status = %s, want expired", got.Status)
 	}
 	if _, err := os.Stat(item.BodyFile); !os.IsNotExist(err) {
@@ -415,7 +421,7 @@ func TestReplayFailureKeepsPending(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("faq batch must be held, got %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 
 	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -436,7 +442,7 @@ func TestReplayFailureKeepsPending(t *testing.T) {
 	}
 	g.cfg.Upstream = orig
 
-	if got := reviews.Get(item.ID); got.Status != ReviewPending {
+	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewPending {
 		t.Errorf("status = %s, want pending after retryable failure", got.Status)
 	}
 	if got := reviews.Get(item.ID); got.LastError == "" {
@@ -461,7 +467,7 @@ func TestRejectAndPermissions(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("faq entry must be held, got %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 
 	// A random user must not be able to decide.
 	stranger := newTestSession(t, g, "mallory@corp.com")
@@ -470,7 +476,7 @@ func TestRejectAndPermissions(t *testing.T) {
 	if ok, _ := g.RejectItem(g.sessionFrom(httpReq), item.ID, ""); ok {
 		t.Fatal("stranger must not decide")
 	}
-	if got := reviews.Get(item.ID); got.Status != ReviewPending {
+	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewPending {
 		t.Errorf("item must stay pending after denied decision, got %s", got.Status)
 	}
 
@@ -482,7 +488,7 @@ func TestRejectAndPermissions(t *testing.T) {
 	if !ok || msg != "" {
 		t.Fatalf("creator reject failed: %s", msg)
 	}
-	if got := reviews.Get(item.ID); got.Status != ReviewRejected || got.LastError != "垃圾内容" {
+	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewRejected || got.LastError != "垃圾内容" {
 		t.Errorf("reject state wrong: %+v", got)
 	}
 	if _, err := os.Stat(item.BodyFile); !os.IsNotExist(err) {
@@ -501,7 +507,7 @@ func TestSecondSpaceOwnerCanDecide(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("hold failed: %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 
 	// bob must see the item in the review console (reviewer visibility).
 	httpReq := httptest.NewRequest("GET", "/sso/review/api/items", nil)
@@ -528,18 +534,18 @@ func TestSecondSpaceOwnerCanDecide(t *testing.T) {
 	if !ok {
 		t.Fatalf("second owner approve failed: %s", msg)
 	}
-	if got := reviews.Get(item.ID); got.Status != ReviewApproved || got.DecidedBy != "web:bob@corp.com" {
+	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewApproved || got.DecidedBy != "web:bob@corp.com" {
 		t.Errorf("state after bob approve: %+v", got)
 	}
 }
 
 func TestOversizeAndMissingAuthPassThrough(t *testing.T) {
-	store, _ := NewStore(t.TempDir())
+	store, _ := auth.NewStore(t.TempDir())
 	signer := newTestSigner(t)
-	reviews, _ := NewReviewStore(t.TempDir(), 1, 30) // 1MB cap
+	reviews, _ := reviewstore.NewReviewStore(t.TempDir(), 1, 30) // 1MB cap
 	up := newUpstreamRecorder(t)
 	g := &Gateway{
-		cfg: &Config{
+		cfg: &config.Config{
 			ReviewEnabled: true, ReviewMaxBodyMB: 1, ReviewAdmins: []string{"boss@corp.com"},
 			Upstream: up.srv.URL,
 		},
@@ -586,7 +592,7 @@ func TestServeSpoolFile(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("hold failed: %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 
 	httpReq := httptest.NewRequest("GET", "/sso/review/api/items/"+item.ID+"/file", nil)
 	rec2 := httptest.NewRecorder()
@@ -601,7 +607,7 @@ func TestServeSpoolFile(t *testing.T) {
 	// Uploaded HTML must be downgraded so it can never execute on our origin.
 	rec3 := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
 		`{"url":"https://x"}`, "text/html; charset=utf-8")
-	item3 := reviews.List(ReviewPending)[0]
+	item3 := reviews.List(reviewstore.ReviewPending)[0]
 	_ = rec3
 	rec4 := httptest.NewRecorder()
 	g.serveSpool(rec4, httpReq, item3, false)
@@ -668,7 +674,7 @@ func TestDuplicateSubmissionsMirrored(t *testing.T) {
 	if rec1.Code != http.StatusOK {
 		t.Fatalf("first hold failed: %d", rec1.Code)
 	}
-	first := reviews.List(ReviewPending)
+	first := reviews.List(reviewstore.ReviewPending)
 	if len(first) != 1 {
 		t.Fatalf("pending = %d, want 1", len(first))
 	}
@@ -678,7 +684,7 @@ func TestDuplicateSubmissionsMirrored(t *testing.T) {
 		t.Fatalf("duplicate hold failed: %d", rec2.Code)
 	}
 	var resp struct {
-		Success bool `json:"success"`
+		Success bool   `json:"success"`
 		Code    string `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
@@ -702,7 +708,7 @@ func TestDuplicateSubmissionsMirrored(t *testing.T) {
 	// A different body still queues normally.
 	rec3 := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
 		`{"url":"https://example.com/other.pdf","title":"另一份"}`, "application/json")
-	if rec3.Code != http.StatusOK || len(reviews.List(ReviewPending)) != 2 {
+	if rec3.Code != http.StatusOK || len(reviews.List(reviewstore.ReviewPending)) != 2 {
 		t.Errorf("distinct content must queue separately")
 	}
 }
@@ -714,7 +720,7 @@ func TestPollSynthesis(t *testing.T) {
 
 	hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
 		`{"url":"https://example.com/a.pdf","title":"A"}`, "application/json")
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 
 	// Pending → pending.
 	req := httptest.NewRequest("GET", "/api/v1/knowledge/batch?ids=gw-review-"+item.ID+"&ids=real-1&kb_id=kb-1", nil)
@@ -789,8 +795,8 @@ func TestItemsPayloadFields(t *testing.T) {
 	var resp struct {
 		Success bool `json:"success"`
 		Data    struct {
-			CanReview    bool           `json:"can_review"`
-			PendingForMe int            `json:"pending_for_me"`
+			CanReview    bool             `json:"can_review"`
+			PendingForMe int              `json:"pending_for_me"`
 			Items        []map[string]any `json:"items"`
 			Mine         []map[string]any `json:"mine"`
 		} `json:"data"`
@@ -838,7 +844,7 @@ func TestOneTapApprovalFlow(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("hold failed: %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 
 	// Valid link → confirmation page with the item details.
 	pageURL := g.approveURL(item, "approve", "alice@corp.com")
@@ -846,7 +852,7 @@ func TestOneTapApprovalFlow(t *testing.T) {
 	rec2 := httptest.NewRecorder()
 	g.handleApprovePage(rec2, req)
 	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "确认通过") || !strings.Contains(rec2.Body.String(), "一键审批") {
-		t.Fatalf("confirm page wrong: %d %s", rec2.Code, truncate(rec2.Body.String(), 200))
+		t.Fatalf("confirm page wrong: %d %s", rec2.Code, dingtalk.Truncate(rec2.Body.String(), 200))
 	}
 
 	// Tampered signature → rejected.
@@ -854,7 +860,7 @@ func TestOneTapApprovalFlow(t *testing.T) {
 	rec3 := httptest.NewRecorder()
 	g.handleApprovePage(rec3, httptest.NewRequest("GET", tampered, nil))
 	if !strings.Contains(rec3.Body.String(), "链接无效") {
-		t.Errorf("tampered token must be rejected, got %s", truncate(rec3.Body.String(), 120))
+		t.Errorf("tampered token must be rejected, got %s", dingtalk.Truncate(rec3.Body.String(), 120))
 	}
 
 	// Expired token → rejected.
@@ -864,7 +870,7 @@ func TestOneTapApprovalFlow(t *testing.T) {
 	rec4 := httptest.NewRecorder()
 	g.handleApprovePage(rec4, httptest.NewRequest("GET", expired, nil))
 	if !strings.Contains(rec4.Body.String(), "链接无效") {
-		t.Errorf("expired token must be rejected, got %s", truncate(rec4.Body.String(), 120))
+		t.Errorf("expired token must be rejected, got %s", dingtalk.Truncate(rec4.Body.String(), 120))
 	}
 
 	// POST confirm → decision executed with dingtalk actor, doc replayed.
@@ -874,11 +880,11 @@ func TestOneTapApprovalFlow(t *testing.T) {
 	rec5 := httptest.NewRecorder()
 	g.handleApproveConfirm(rec5, post)
 	if !strings.Contains(rec5.Body.String(), "已通过审批") {
-		t.Errorf("result page wrong: %s", truncate(rec5.Body.String(), 160))
+		t.Errorf("result page wrong: %s", dingtalk.Truncate(rec5.Body.String(), 160))
 	}
 
 	got := reviews.Get(item.ID)
-	if got.Status != ReviewApproved {
+	if got.Status != reviewstore.ReviewApproved {
 		t.Errorf("status = %s, want approved", got.Status)
 	}
 	if !strings.HasPrefix(got.DecidedBy, "dingtalk:") {
@@ -893,7 +899,7 @@ func TestOneTapApprovalFlow(t *testing.T) {
 	rec6 := httptest.NewRecorder()
 	g.handleApprovePage(rec6, httptest.NewRequest("GET", pageURL, nil))
 	if !strings.Contains(rec6.Body.String(), "已通过审批") {
-		t.Errorf("decided page wrong: %s", truncate(rec6.Body.String(), 120))
+		t.Errorf("decided page wrong: %s", dingtalk.Truncate(rec6.Body.String(), 120))
 	}
 }
 
@@ -906,7 +912,7 @@ func TestOneTapRejectFlow(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("hold failed: %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 
 	pageURL := g.approveURL(item, "reject", "bob@corp.com")
 	form := strings.TrimPrefix(pageURL, g.cfg.PublicBaseURL+"/sso/approve?") + "&reason=内容不符"
@@ -916,10 +922,10 @@ func TestOneTapRejectFlow(t *testing.T) {
 	g.handleApproveConfirm(rec2, post)
 
 	if !strings.Contains(rec2.Body.String(), "未通过审批") {
-		t.Errorf("result page wrong: %s", truncate(rec2.Body.String(), 160))
+		t.Errorf("result page wrong: %s", dingtalk.Truncate(rec2.Body.String(), 160))
 	}
 	got := reviews.Get(item.ID)
-	if got.Status != ReviewRejected || got.LastError != "内容不符" {
+	if got.Status != reviewstore.ReviewRejected || got.LastError != "内容不符" {
 		t.Errorf("reject state wrong: %+v", got)
 	}
 	if !strings.HasPrefix(got.DecidedBy, "dingtalk:") {
@@ -937,7 +943,7 @@ func TestViewFileLink(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("hold failed: %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 
 	// Pending → file bytes inline.
 	viewURL := g.approveURL(item, "view", "alice@corp.com")
@@ -945,7 +951,7 @@ func TestViewFileLink(t *testing.T) {
 	rec2 := httptest.NewRecorder()
 	g.handleApprovePage(rec2, req)
 	if rec2.Body.String() != "VIEWFILEBYTES" {
-		t.Errorf("view page = %q, want file bytes", truncate(rec2.Body.String(), 120))
+		t.Errorf("view page = %q, want file bytes", dingtalk.Truncate(rec2.Body.String(), 120))
 	}
 	if cd := rec2.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "inline") {
 		t.Errorf("disposition = %q, want inline", cd)
@@ -963,7 +969,7 @@ func TestViewFileLink(t *testing.T) {
 	rec3 := httptest.NewRecorder()
 	g.handleApprovePage(rec3, httptest.NewRequest("GET", viewURL, nil))
 	if !strings.Contains(rec3.Body.String(), "已通过审批") {
-		t.Errorf("decided view page wrong: %s", truncate(rec3.Body.String(), 120))
+		t.Errorf("decided view page wrong: %s", dingtalk.Truncate(rec3.Body.String(), 120))
 	}
 }
 
@@ -1005,11 +1011,11 @@ func TestReplayRefreshSurvivesExpiredToken(t *testing.T) {
 	origUp := g.cfg.Upstream
 	t.Cleanup(func() { g.cfg.Upstream = origUp })
 
-	creds, err := NewCredStore(t.TempDir(), stub.URL)
+	creds, err := creds.NewCredStore(t.TempDir(), stub.URL)
 	if err != nil {
 		t.Fatalf("cred store: %v", err)
 	}
-	creds.observe("alice@corp.com", "old-access", "stored-refresh")
+	creds.Observe("alice@corp.com", "old-access", "stored-refresh")
 	g.creds = creds
 
 	// Hold against the real metadata upstream first, then point the gateway
@@ -1019,7 +1025,7 @@ func TestReplayRefreshSurvivesExpiredToken(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("hold failed: %d", rec.Code)
 	}
-	item := reviews.List(ReviewPending)[0]
+	item := reviews.List(reviewstore.ReviewPending)[0]
 	g.cfg.Upstream = stub.URL
 
 	httpReq := httptest.NewRequest("POST", "/sso/review/api/items/"+item.ID+"/approve", nil)
@@ -1030,14 +1036,14 @@ func TestReplayRefreshSurvivesExpiredToken(t *testing.T) {
 	}
 
 	got := reviews.Get(item.ID)
-	if got.Status != ReviewApproved {
+	if got.Status != reviewstore.ReviewApproved {
 		t.Errorf("status = %s, want approved via refresh", got.Status)
 	}
 	if got.AuthHeader != "Bearer fresh-token" {
 		t.Errorf("stored auth header = %q, want refreshed bearer", got.AuthHeader)
 	}
-	if creds.refreshEmailFor("fresh-refresh") != "alice@corp.com" {
-		t.Errorf("rotated refresh token not recorded: %v", creds.byRefresh)
+	if creds.RefreshEmailFor("fresh-refresh") != "alice@corp.com" {
+		t.Errorf("rotated refresh token not recorded (RefreshEmailFor mismatch)")
 	}
 }
 
@@ -1045,11 +1051,11 @@ func TestReplayRefreshSurvivesExpiredToken(t *testing.T) {
 // responses all land in the cred store with the right owner.
 func TestCaptureAuthTraffic(t *testing.T) {
 	g, _, _ := newReviewGateway(t)
-	creds, err := NewCredStore(t.TempDir(), g.cfg.Upstream)
+	creds, err := creds.NewCredStore(t.TempDir(), g.cfg.Upstream)
 	if err != nil {
 		t.Fatalf("cred store: %v", err)
 	}
-	creds.observe("alice@corp.com", "a1", "stored-refresh")
+	creds.Observe("alice@corp.com", "a1", "stored-refresh")
 	g.creds = creds
 
 	// OIDC callback: tokens ride in the redirect fragment.
@@ -1065,9 +1071,7 @@ func TestCaptureAuthTraffic(t *testing.T) {
 		Request:    httptest.NewRequest("GET", "/api/v1/auth/oidc/callback", nil),
 	}
 	g.captureAuthResponse(resp)
-	creds.mu.Lock()
-	bob := creds.byEmail["bob@corp.com"]
-	creds.mu.Unlock()
+	bob := creds.LookupByEmail("bob@corp.com")
 	if bob == nil || bob.Access != "bob-access" || bob.Refresh != "bob-refresh" {
 		t.Errorf("oidc capture = %+v", bob)
 	}
@@ -1079,9 +1083,7 @@ func TestCaptureAuthTraffic(t *testing.T) {
 		Request:    httptest.NewRequest("POST", "/api/v1/auth/login", nil),
 	}
 	g.captureAuthResponse(resp2)
-	creds.mu.Lock()
-	carol := creds.byEmail["carol@corp.com"]
-	creds.mu.Unlock()
+	carol := creds.LookupByEmail("carol@corp.com")
 	if carol == nil || carol.Refresh != "c2" {
 		t.Errorf("login capture = %+v", carol)
 	}
@@ -1101,13 +1103,11 @@ func TestCaptureAuthTraffic(t *testing.T) {
 		Request:    req,
 	}
 	g.captureAuthResponse(resp3)
-	creds.mu.Lock()
-	alice := creds.byEmail["alice@corp.com"]
-	creds.mu.Unlock()
+	alice := creds.LookupByEmail("alice@corp.com")
 	if alice == nil || alice.Access != "a2" || alice.Refresh != "r2" {
 		t.Errorf("refresh capture = %+v", alice)
 	}
-	if creds.refreshEmailFor("r2") != "alice@corp.com" {
-		t.Errorf("rotation attribution broken: %v", creds.byRefresh)
+	if creds.RefreshEmailFor("r2") != "alice@corp.com" {
+		t.Errorf("rotation attribution broken: RefreshEmailFor mismatch")
 	}
 }

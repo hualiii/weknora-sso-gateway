@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"bytes"
@@ -9,120 +9,8 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 )
-
-// credTokens is the freshest WeKnora token pair observed for one user.
-type credTokens struct {
-	Access    string    `json:"access"`
-	Refresh   string    `json:"refresh"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
-// CredStore records the WeKnora tokens the gateway sees in proxied auth
-// traffic. WeKnora access tokens expire after 24h, which used to make any
-// approval later than that fail as "expired" — the replay hit 401 and the
-// item could not be ingested. Capturing refresh tokens removes that deadline:
-// at decision time the gateway exchanges the stored refresh token for a fresh
-// access token and retries the replay.
-//
-// Capture points (all responses flow through the reverse proxy):
-//   - GET  /api/v1/auth/oidc/callback  — 302 Location carries the token pair
-//     inside the #oidc_result= fragment (base64url JSON)
-//   - POST /api/v1/auth/login          — JSON body with token + refresh_token
-//   - POST /api/v1/auth/switch-tenant  — same shape as login
-//   - POST /api/v1/auth/refresh        — JSON body with the rotated pair;
-//     attributed to a user via the old refresh token from the request body
-//
-// Storage is <dataDir>/tokens.json (0600) — the same trust domain as the RSA
-// signing key already in that directory. Set REVIEW_REPLAY_REFRESH=false to
-// disable both capture and refresh; expired items then behave as before.
-type CredStore struct {
-	mu        sync.Mutex
-	path      string
-	upstream  string
-	client    *http.Client
-	byEmail   map[string]*credTokens
-	byRefresh map[string]string
-}
-
-func NewCredStore(dataDir, upstream string) (*CredStore, error) {
-	s := &CredStore{
-		path:      filepath.Join(dataDir, "tokens.json"),
-		upstream:  upstream,
-		client:    &http.Client{Timeout: 30 * time.Second},
-		byEmail:   map[string]*credTokens{},
-		byRefresh: map[string]string{},
-	}
-	raw, err := os.ReadFile(s.path)
-	if err == nil {
-		var saved map[string]*credTokens
-		if json.Unmarshal(raw, &saved) == nil {
-			for email, t := range saved {
-				if t == nil || t.Refresh == "" {
-					continue
-				}
-				s.byEmail[email] = t
-				s.byRefresh[t.Refresh] = email
-			}
-		}
-	}
-	return s, nil
-}
-
-// observe records the latest token pair for a user. Empty fields never
-// overwrite a stored value.
-func (s *CredStore) observe(email, access, refresh string) {
-	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	t := s.byEmail[email]
-	if t == nil {
-		t = &credTokens{}
-		s.byEmail[email] = t
-	}
-	if access != "" {
-		t.Access = access
-	}
-	if refresh != "" && refresh != t.Refresh {
-		if t.Refresh != "" {
-			delete(s.byRefresh, t.Refresh)
-		}
-		t.Refresh = refresh
-		s.byRefresh[refresh] = email
-	}
-	if access != "" || refresh != "" {
-		t.UpdatedAt = time.Now()
-	}
-	s.persistLocked()
-}
-
-// refreshEmailFor attributes a refresh-token request/response to a user by
-// matching the (old) refresh token against captured pairs.
-func (s *CredStore) refreshEmailFor(oldRefresh string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.byRefresh[oldRefresh]
-}
-
-// persistLocked writes the store atomically. Caller holds the mutex.
-func (s *CredStore) persistLocked() {
-	tmp := s.path + ".tmp"
-	raw, err := json.MarshalIndent(s.byEmail, "", "  ")
-	if err != nil {
-		return
-	}
-	if os.WriteFile(tmp, raw, 0o600) == nil {
-		_ = os.Rename(tmp, s.path)
-	}
-}
 
 // ---- capture ----
 
@@ -195,7 +83,7 @@ func (g *Gateway) captureOIDCFragment(location string) {
 	if json.Unmarshal(decoded, &payload) != nil || !payload.Success || payload.User.Email == "" {
 		return
 	}
-	g.creds.observe(payload.User.Email, payload.Token, payload.RefreshToken)
+	g.creds.Observe(payload.User.Email, payload.Token, payload.RefreshToken)
 	log.Printf("creds: captured tokens for %s (oidc callback)", payload.User.Email)
 }
 
@@ -221,7 +109,7 @@ func (g *Gateway) captureTokenBody(resp *http.Response, fallbackEmail string) {
 	if email == "" || payload.Token == "" {
 		return
 	}
-	g.creds.observe(email, payload.Token, payload.RefreshToken)
+	g.creds.Observe(email, payload.Token, payload.RefreshToken)
 	log.Printf("creds: captured tokens for %s (%s)", email, resp.Request.URL.Path)
 }
 
@@ -233,7 +121,7 @@ func (g *Gateway) captureRefreshResponse(resp *http.Response) {
 	oldRefresh, _ := old.(string)
 	var email string
 	if oldRefresh != "" {
-		email = g.creds.refreshEmailFor(oldRefresh)
+		email = g.creds.RefreshEmailFor(oldRefresh)
 	}
 	if email == "" {
 		return
@@ -249,7 +137,7 @@ func (g *Gateway) captureRefreshResponse(resp *http.Response) {
 	if json.Unmarshal(raw, &payload) != nil || payload.AccessToken == "" {
 		return
 	}
-	g.creds.observe(email, payload.AccessToken, payload.RefreshToken)
+	g.creds.Observe(email, payload.AccessToken, payload.RefreshToken)
 	log.Printf("creds: refreshed tokens for %s (auth/refresh)", email)
 }
 
@@ -276,13 +164,10 @@ func (g *Gateway) refreshUploaderToken(email string) (string, bool) {
 	if g.creds == nil {
 		return "", false
 	}
-	g.creds.mu.Lock()
-	t := g.creds.byEmail[strings.ToLower(email)]
 	rt := ""
-	if t != nil {
+	if t := g.creds.LookupByEmail(email); t != nil {
 		rt = t.Refresh
 	}
-	g.creds.mu.Unlock()
 	if rt == "" {
 		log.Printf("creds: no refresh token stored for %s", email)
 		return "", false
@@ -294,7 +179,7 @@ func (g *Gateway) refreshUploaderToken(email string) (string, bool) {
 		return "", false
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := g.creds.client.Do(req)
+	resp, err := g.creds.Client().Do(req)
 	if err != nil {
 		log.Printf("creds: refresh call failed for %s: %v", email, err)
 		return "", false
@@ -313,7 +198,7 @@ func (g *Gateway) refreshUploaderToken(email string) (string, bool) {
 	if json.Unmarshal(raw, &payload) != nil || payload.AccessToken == "" {
 		return "", false
 	}
-	g.creds.observe(email, payload.AccessToken, payload.RefreshToken)
+	g.creds.Observe(email, payload.AccessToken, payload.RefreshToken)
 	log.Printf("creds: minted fresh access token for %s", email)
 	return "Bearer " + payload.AccessToken, true
 }

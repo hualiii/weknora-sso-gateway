@@ -1,4 +1,4 @@
-package main
+package auth
 
 import (
 	"crypto"
@@ -170,6 +170,13 @@ func (s *Signer) mac(body string) []byte {
 	h := hmac.New(sha256.New, s.state)
 	h.Write([]byte(body))
 	return h.Sum(nil)
+}
+
+// MAC signs an arbitrary payload with the state HMAC key. Exposed for
+// callers that build their own signed tokens on top of the gateway key
+// (e.g. the one-tap approval links in the review flow).
+func (s *Signer) MAC(body string) []byte {
+	return s.mac(body)
 }
 
 func b64(raw []byte) string {

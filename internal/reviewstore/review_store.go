@@ -1,4 +1,4 @@
-package main
+package reviewstore
 
 import (
 	"encoding/json"
@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"weknora-sso-gateway/internal/auth"
 )
 
 // ReviewStatus is the lifecycle of a held upload:
@@ -188,7 +190,7 @@ func (i *ReviewItem) IsReviewer(email string) bool {
 // Create assigns an ID and persists the item. The caller has already spooled
 // the body to BodyFile.
 func (s *ReviewStore) Create(item *ReviewItem) error {
-	id, err := randomToken()
+	id, err := auth.RandomToken()
 	if err != nil {
 		return err
 	}
@@ -384,12 +386,12 @@ func (s *ReviewStore) janitor() {
 	}
 }
 
-// spoolBody streams r.Body into a new spool temp file, enforcing the size
+// SpoolBody streams r.Body into a new spool temp file, enforcing the size
 // cap. It returns the finalize function (rename to the final spool path),
 // a restore function that hands the spooled bytes back as r.Body for
 // pass-through, and the temp path (so callers can inspect the bytes while
 // deciding).
-func (s *ReviewStore) spoolBody(r *http.Request) (finalize func() (string, int64, error), restore func(), spoolPath string, overLimit bool, err error) {
+func (s *ReviewStore) SpoolBody(r *http.Request) (finalize func() (string, int64, error), restore func(), spoolPath string, overLimit bool, err error) {
 	tmp, err := os.CreateTemp(s.filesDir, ".spool-*")
 	if err != nil {
 		return nil, nil, "", false, err
@@ -412,7 +414,7 @@ func (s *ReviewStore) spoolBody(r *http.Request) (finalize func() (string, int64
 	}
 
 	finalize = func() (string, int64, error) {
-		id, err := randomToken()
+		id, err := auth.RandomToken()
 		if err != nil {
 			_ = os.Remove(tmpPath)
 			return "", 0, err
