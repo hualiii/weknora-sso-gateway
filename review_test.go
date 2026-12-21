@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/base64"
 	"fmt"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -962,5 +964,150 @@ func TestViewFileLink(t *testing.T) {
 	g.handleApprovePage(rec3, httptest.NewRequest("GET", viewURL, nil))
 	if !strings.Contains(rec3.Body.String(), "已通过审批") {
 		t.Errorf("decided view page wrong: %s", truncate(rec3.Body.String(), 120))
+	}
+}
+
+// The 24h access-token deadline: when a replay hits 401 the gateway exchanges
+// the captured refresh token for a fresh access token and retries, so late
+// approvals still ingest instead of expiring.
+func TestReplayRefreshSurvivesExpiredToken(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+	g.cfg.ReviewReplayRefresh = true
+
+	// Upstream: ingestion 401s on the captured (stale) bearer, 200s on the
+	// refreshed one; /auth/refresh rotates the pair.
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case r.URL.Path == "/api/v1/auth/refresh":
+			var payload struct {
+				RefreshToken string `json:"refreshToken"`
+			}
+			_ = json.Unmarshal(body, &payload)
+			if payload.RefreshToken != "stored-refresh" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			writeJSON(w, 200, map[string]any{
+				"success": true, "access_token": "fresh-token", "refresh_token": "fresh-refresh",
+			})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/knowledge"):
+			if r.Header.Get("Authorization") != "Bearer fresh-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{}})
+		default:
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{}})
+		}
+	}))
+	defer stub.Close()
+	origUp := g.cfg.Upstream
+	t.Cleanup(func() { g.cfg.Upstream = origUp })
+
+	creds, err := NewCredStore(t.TempDir(), stub.URL)
+	if err != nil {
+		t.Fatalf("cred store: %v", err)
+	}
+	creds.observe("alice@corp.com", "old-access", "stored-refresh")
+	g.creds = creds
+
+	// Hold against the real metadata upstream first, then point the gateway
+	// at the auth-failing stub for the replay leg.
+	rec := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
+		`{"url":"https://example.com/late.pdf","title":"迟到审批"}`, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hold failed: %d", rec.Code)
+	}
+	item := reviews.List(ReviewPending)[0]
+	g.cfg.Upstream = stub.URL
+
+	httpReq := httptest.NewRequest("POST", "/sso/review/api/items/"+item.ID+"/approve", nil)
+	httpReq.AddCookie(newTestSession(t, g, "alice@corp.com"))
+	ok, msg := g.ApproveItem(g.sessionFrom(httpReq), item.ID)
+	if !ok {
+		t.Fatalf("late approve failed: %s", msg)
+	}
+
+	got := reviews.Get(item.ID)
+	if got.Status != ReviewApproved {
+		t.Errorf("status = %s, want approved via refresh", got.Status)
+	}
+	if got.AuthHeader != "Bearer fresh-token" {
+		t.Errorf("stored auth header = %q, want refreshed bearer", got.AuthHeader)
+	}
+	if creds.refreshEmailFor("fresh-refresh") != "alice@corp.com" {
+		t.Errorf("rotated refresh token not recorded: %v", creds.byRefresh)
+	}
+}
+
+// Passive capture: the OIDC callback fragment, login bodies and refresh
+// responses all land in the cred store with the right owner.
+func TestCaptureAuthTraffic(t *testing.T) {
+	g, _, _ := newReviewGateway(t)
+	creds, err := NewCredStore(t.TempDir(), g.cfg.Upstream)
+	if err != nil {
+		t.Fatalf("cred store: %v", err)
+	}
+	creds.observe("alice@corp.com", "a1", "stored-refresh")
+	g.creds = creds
+
+	// OIDC callback: tokens ride in the redirect fragment.
+	payload, _ := json.Marshal(map[string]any{
+		"success": true,
+		"user":    map[string]any{"email": "bob@corp.com"},
+		"token":   "bob-access", "refresh_token": "bob-refresh",
+	})
+	frag := url.QueryEscape(base64.RawURLEncoding.EncodeToString(payload))
+	resp := &http.Response{
+		StatusCode: http.StatusFound,
+		Header:     http.Header{"Location": {"http://front/#oidc_result=" + frag}},
+		Request:    httptest.NewRequest("GET", "/api/v1/auth/oidc/callback", nil),
+	}
+	g.captureAuthResponse(resp)
+	creds.mu.Lock()
+	bob := creds.byEmail["bob@corp.com"]
+	creds.mu.Unlock()
+	if bob == nil || bob.Access != "bob-access" || bob.Refresh != "bob-refresh" {
+		t.Errorf("oidc capture = %+v", bob)
+	}
+
+	// Login body: flat JSON with user + token pair.
+	resp2 := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(`{"success":true,"user":{"email":"carol@corp.com"},"token":"c1","refresh_token":"c2"}`)),
+		Request:    httptest.NewRequest("POST", "/api/v1/auth/login", nil),
+	}
+	g.captureAuthResponse(resp2)
+	creds.mu.Lock()
+	carol := creds.byEmail["carol@corp.com"]
+	creds.mu.Unlock()
+	if carol == nil || carol.Refresh != "c2" {
+		t.Errorf("login capture = %+v", carol)
+	}
+	// The drained body must still serve the exact bytes.
+	after, _ := io.ReadAll(resp2.Body)
+	if string(after) != `{"success":true,"user":{"email":"carol@corp.com"},"token":"c1","refresh_token":"c2"}` {
+		t.Errorf("drained body altered: %q", after)
+	}
+
+	// Refresh response: attributed via the old refresh token stashed in the
+	// request context.
+	req := httptest.NewRequest("POST", "/api/v1/auth/refresh", strings.NewReader(`{"refreshToken":"stored-refresh"}`))
+	req = stashRefreshRequestBody(req)
+	resp3 := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(`{"access_token":"a2","refresh_token":"r2"}`)),
+		Request:    req,
+	}
+	g.captureAuthResponse(resp3)
+	creds.mu.Lock()
+	alice := creds.byEmail["alice@corp.com"]
+	creds.mu.Unlock()
+	if alice == nil || alice.Access != "a2" || alice.Refresh != "r2" {
+		t.Errorf("refresh capture = %+v", alice)
+	}
+	if creds.refreshEmailFor("r2") != "alice@corp.com" {
+		t.Errorf("rotation attribution broken: %v", creds.byRefresh)
 	}
 }

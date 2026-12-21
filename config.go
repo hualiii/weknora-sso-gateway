@@ -108,6 +108,13 @@ type Config struct {
 	// new pending item is broadcast to that group read-only (approvals still
 	// happen via the reviewer's card or the web dialog).
 	ReviewBotWebhook string
+
+	// ReviewReplayRefresh removes the 24h approval deadline. When true the
+	// gateway captures the WeKnora refresh tokens observed in proxied auth
+	// traffic (login / OIDC callback / switch-tenant / refresh) and, when a
+	// replay hits 401, exchanges the uploader's refresh token for a fresh
+	// access token before giving up. Default true.
+	ReviewReplayRefresh bool
 }
 
 func loadConfig() (*Config, error) {
@@ -138,6 +145,7 @@ func loadConfig() (*Config, error) {
 		DingTalkAgentID:     env("DINGTALK_AGENT_ID", ""),
 		ReviewTokenTTL:      time.Duration(envInt("REVIEW_TOKEN_TTL_DAYS", 7)) * 24 * time.Hour,
 		ReviewBotWebhook:    env("REVIEW_BOT_WEBHOOK", ""),
+		ReviewReplayRefresh: envBool("REVIEW_REPLAY_REFRESH", true),
 	}
 
 	for _, item := range strings.Split(env("REVIEW_ADMINS", ""), ",") {

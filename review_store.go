@@ -300,6 +300,19 @@ func (s *ReviewStore) UpdateReviewers(id string, emails, names []string) {
 	_ = s.persistLocked(item)
 }
 
+// SetAuthHeader updates the stored credentials of a held request (used when
+// the replay refreshed the uploader's token) and persists it.
+func (s *ReviewStore) SetAuthHeader(id, auth string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item := s.items[id]
+	if item == nil {
+		return
+	}
+	item.AuthHeader = auth
+	_ = s.persistLocked(item)
+}
+
 // Release returns a claimed item to pending after a retryable replay failure,
 // keeping the spool so the reviewer can try again.
 func (s *ReviewStore) Release(id string, lastErr string) {

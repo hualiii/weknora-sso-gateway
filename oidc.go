@@ -18,7 +18,11 @@ type Gateway struct {
 	signer *Signer
 	dt     *DingTalk
 
-	// review holds KB ingestion requests until the KB creator approves them.
+	// creds records observed WeKnora refresh tokens so replays can survive
+	// the 24h access-token expiry. Assigned in main.go; nil when disabled.
+	creds *CredStore
+
+	// review holds KB ingestion requests until a space owner approves them.
 	// Assigned in main.go; nil in tests that don't exercise review.
 	review *ReviewStore
 }

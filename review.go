@@ -708,6 +708,20 @@ func (g *Gateway) decideApprove(id, actor string) (bool, string) {
 	}
 
 	ok, replayErr := g.replay(item)
+
+	// The uploader's WeKnora access token lives only 24h. When the replay
+	// hits 401/403, exchange the stored refresh token for a fresh access
+	// token and retry once — this removes the 24h approval deadline for
+	// users who signed in through this gateway.
+	if !ok && isAuthError(replayErr) && g.cfg.ReviewReplayRefresh {
+		if auth, refreshed := g.refreshUploaderToken(item.UploaderEmail); refreshed {
+			item.AuthHeader = auth
+			g.review.SetAuthHeader(id, auth)
+			log.Printf("review: refreshed uploader token for %s, retrying replay of %s", item.UploaderEmail, id)
+			ok, replayErr = g.replay(item)
+		}
+	}
+
 	if ok {
 		item.DecidedBy = actor
 		g.review.Finish(id, ReviewApproved, "")
@@ -724,7 +738,7 @@ func (g *Gateway) decideApprove(id, actor string) (bool, string) {
 				"**知识库**：%s\n\n---\n\n<font color=#999999>请重新上传</font>",
 			displayTitle(item), kbLabel(item))
 		g.notifyUploaderAsync(item, "审批超时提醒", expired)
-		return false, "上传者的登录凭证已过期，无法入库；已通知其重新上传"
+		return false, "上传者的登录凭证已过期且无法续期，无法入库；已通知其重新上传"
 	}
 
 	g.review.Release(id, replayErr.Error())

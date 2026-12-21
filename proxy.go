@@ -91,6 +91,13 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Token refreshes rotate the pair without naming the user; buffer the
+	// small request body so the response capture can attribute the new pair
+	// by matching the old refresh token.
+	if g.creds != nil && r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/refresh" {
+		r = stashRefreshRequestBody(r)
+	}
+
 	target, err := url.Parse(g.cfg.Upstream)
 	if err != nil {
 		http.Error(w, "bad upstream", http.StatusInternalServerError)
@@ -118,6 +125,9 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		// them follow the browsing origin so login lands where the user
 		// started instead of the configured fixed address.
 		ModifyResponse: func(resp *http.Response) error {
+			// Passive capture of WeKnora token pairs in auth traffic; never
+			// alters the response served to the browser.
+			g.captureAuthResponse(resp)
 			if loc := resp.Header.Get("Location"); loc != "" {
 				if rewritten, ok := g.rewriteLocationToBrowsingOrigin(loc, resp.Request); ok {
 					resp.Header.Set("Location", rewritten)

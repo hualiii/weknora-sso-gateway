@@ -35,6 +35,15 @@ func main() {
 		// Items held before the space-owner upgrade recorded the KB creator
 		// as reviewer; re-resolve them against the tenant owner list.
 		gw.RefreshPendingReviewers()
+		// Capture WeKnora refresh tokens seen in proxied auth traffic so
+		// replays can outlive the 24h access-token expiry.
+		if cfg.ReviewReplayRefresh {
+			creds, err := NewCredStore(cfg.DataDir, cfg.Upstream)
+			if err != nil {
+				log.Fatalf("cred store: %v", err)
+			}
+			gw.creds = creds
+		}
 	}
 
 	log.Printf("env           %s", cfg.Env)
@@ -48,9 +57,9 @@ func main() {
 	log.Printf("email key     %s", cfg.EmailStrategy)
 	log.Printf("hide form     %v", cfg.HidePasswordForm)
 	log.Printf("login guard   %v", len(cfg.LocalLoginAllowlist) > 0)
-	log.Printf("upload review %v (admins=%d max_body=%dMB retention=%dd agent_notify=%v token_ttl=%s group_bot=%v)",
+	log.Printf("upload review %v (admins=%d max_body=%dMB retention=%dd agent_notify=%v token_ttl=%s group_bot=%v replay_refresh=%v)",
 		cfg.ReviewEnabled, len(cfg.ReviewAdmins), cfg.ReviewMaxBodyMB, cfg.ReviewRetentionDays,
-		cfg.DingTalkAgentID != "", cfg.ReviewTokenTTL, cfg.ReviewBotWebhook != "")
+		cfg.DingTalkAgentID != "", cfg.ReviewTokenTTL, cfg.ReviewBotWebhook != "", cfg.ReviewReplayRefresh)
 	if cfg.MockUser != "" {
 		log.Printf("MOCK MODE     every login resolves to %s", cfg.MockUser)
 	}
