@@ -142,7 +142,7 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	kb := g.fetchKB(ctx, auth, r.Header.Get("X-Tenant-ID"), kbID)
-	reviewerEmail, reviewerName := g.resolveReviewer(ctx, auth, kb)
+	reviewerEmails, reviewerNames := g.resolveReviewers(ctx, auth, kb)
 
 	bodyFile, bodySize, err := finalize()
 	if err != nil {
@@ -189,8 +189,8 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 		UploaderID:    uploader.ID,
 		UploaderEmail: uploader.Email,
 		UploaderName:  uploader.Name,
-		ReviewerEmail: reviewerEmail,
-		ReviewerName:  reviewerName,
+		ReviewerEmails: reviewerEmails,
+		ReviewerNames:  reviewerNames,
 	}
 	if err := g.review.Create(item); err != nil {
 		_ = os.Remove(bodyFile)
@@ -201,8 +201,8 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 
-	log.Printf("review: held %s %s kb=%s uploader=%s reviewer=%s size=%d id=%s",
-		r.Method, r.URL.Path, kbID, uploader.Email, reviewerEmail, bodySize, item.ID)
+	log.Printf("review: held %s %s kb=%s uploader=%s reviewers=%v size=%d id=%s",
+		r.Method, r.URL.Path, kbID, uploader.Email, reviewerEmails, bodySize, item.ID)
 
 	// Push the approval card to the reviewer and (optionally) a group mirror.
 	// Both are best-effort and never block or fail the hold itself.
@@ -213,7 +213,7 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 	writeHoldResponse(w, holdResponse{
 		ItemID:  item.ID,
 		Status:  "pending",
-		Message: fmt.Sprintf("已提交审批：《%s》 待知识库%s所有者%s审核，通过后自动入库", title, kbLabel(item), reviewer),
+		Message: fmt.Sprintf("已提交审批：《%s》 待知识库%s空间所有者%s审核，通过后自动入库", title, kbLabel(item), reviewer),
 	})
 	return true
 }
@@ -402,14 +402,30 @@ func kbLabel(item *ReviewItem) string {
 	return ""
 }
 
+// reviewerLabel renders the resolved space owners for display. Long lists
+// collapse to the first two names plus a count.
 func reviewerLabel(item *ReviewItem) string {
-	if item.ReviewerName != "" {
-		return fmt.Sprintf("「%s」", item.ReviewerName)
+	names := make([]string, 0, len(item.ReviewerNames))
+	for _, n := range item.ReviewerNames {
+		if strings.TrimSpace(n) != "" {
+			names = append(names, strings.TrimSpace(n))
+		}
 	}
-	if item.ReviewerEmail != "" {
-		return fmt.Sprintf("「%s」", item.ReviewerEmail)
+	if len(names) == 0 {
+		for _, e := range item.ReviewerEmails {
+			if strings.TrimSpace(e) != "" {
+				names = append(names, strings.TrimSpace(e))
+			}
+		}
 	}
-	return "管理员"
+	switch {
+	case len(names) == 0:
+		return "管理员"
+	case len(names) <= 3:
+		return fmt.Sprintf("「%s」", strings.Join(names, "、"))
+	default:
+		return fmt.Sprintf("「%s、%s 等%d人」", names[0], names[1], len(names))
+	}
 }
 
 // spoolSaysPublish reads status out of a spooled manual-knowledge JSON body.
@@ -527,13 +543,14 @@ func (g *Gateway) fetchKB(ctx context.Context, auth, tenantID, kbID string) kbIn
 	return info
 }
 
-// resolveReviewer maps the KB creator to an email the gateway can match
-// against its session cookies (WeKnora emails are exactly the identities this
-// gateway issued). Falls back to empty when the creator cannot be found among
+// resolveReviewers maps the space (tenant) owners to emails the gateway can
+// match against its session cookies (WeKnora emails are exactly the
+// identities this gateway issued). A space may have several owners — all of
+// them may decide. Falls back to empty when owners cannot be found among
 // tenant members, in which case only REVIEW_ADMINS may decide.
-func (g *Gateway) resolveReviewer(ctx context.Context, auth string, kb kbInfo) (string, string) {
-	if kb.Creator == "" || kb.TenantID == "" {
-		return "", ""
+func (g *Gateway) resolveReviewers(ctx context.Context, auth string, kb kbInfo) ([]string, []string) {
+	if kb.TenantID == "" {
+		return nil, nil
 	}
 	var out struct {
 		Success bool `json:"success"`
@@ -542,31 +559,41 @@ func (g *Gateway) resolveReviewer(ctx context.Context, auth string, kb kbInfo) (
 				UserID   string `json:"user_id"`
 				Email    string `json:"email"`
 				Username string `json:"username"`
+				Role     string `json:"role"`
 			} `json:"members"`
 		} `json:"data"`
 	}
-	// Members are paginated; walk pages until the creator shows up. The
-	// tenant header is mandatory here: the KB lives in kb.TenantID and the
+	var emails, names []string
+	// Members are paginated; walk pages collecting every owner. The tenant
+	// header is mandatory here: the KB lives in kb.TenantID and the
 	// uploader's JWT claim may point at a different workspace they are
 	// browsing, which would make WeKnora reject the cross-workspace read.
 	const pageSize = 100
 	for page := 1; page <= 20; page++ {
 		url := fmt.Sprintf("/api/v1/tenants/%s/members?page=%d&page_size=%d", kb.TenantID, page, pageSize)
 		if status, ok := g.upstreamGet(ctx, auth, kb.TenantID, url, &out); !ok || status != http.StatusOK {
-			log.Printf("review: members lookup tenant=%s failed (status %d), reviewer falls back to admins", kb.TenantID, status)
-			return "", ""
+			log.Printf("review: members lookup tenant=%s failed (status %d), reviewers fall back to admins", kb.TenantID, status)
+			return nil, nil
 		}
 		for _, m := range out.Data.Members {
-			if m.UserID == kb.Creator {
-				return strings.ToLower(strings.TrimSpace(m.Email)), m.Username
+			if !strings.EqualFold(strings.TrimSpace(m.Role), "owner") {
+				continue
 			}
+			email := strings.ToLower(strings.TrimSpace(m.Email))
+			if email == "" {
+				continue
+			}
+			emails = append(emails, email)
+			names = append(names, firstNonEmpty(m.Username, email))
 		}
 		if len(out.Data.Members) < pageSize {
 			break
 		}
 	}
-	log.Printf("review: creator %s not found among tenant %s members, reviewer falls back to admins", kb.Creator, kb.TenantID)
-	return "", ""
+	if len(emails) == 0 {
+		log.Printf("review: no owner found among tenant %s members, reviewers fall back to admins", kb.TenantID)
+	}
+	return emails, names
 }
 
 // upstreamGet performs an authenticated GET against the upstream (frontend
@@ -608,13 +635,35 @@ var upstreamClient = &http.Client{Timeout: 10 * time.Minute}
 
 // ---- decisions ----
 
-// canDecide reports whether a session may act on an item: the resolved KB
-// creator, or anyone on the REVIEW_ADMINS list.
+// RefreshPendingReviewers re-resolves the space owners for every pending
+// item left over from an older build, which recorded the KB creator as the
+// sole reviewer. Each lookup replays the tenant member list with the
+// uploader's captured credentials; on failure the recorded reviewers are
+// kept as-is. Best effort at startup only.
+func (g *Gateway) RefreshPendingReviewers() {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	for _, item := range g.review.List(ReviewPending) {
+		if item.TenantID == "" {
+			continue
+		}
+		emails, names := g.resolveReviewers(ctx, item.AuthHeader, kbInfo{TenantID: item.TenantID})
+		if len(emails) == 0 {
+			log.Printf("review: refresh kept recorded reviewers for %s (lookup failed)", item.ID)
+			continue
+		}
+		g.review.UpdateReviewers(item.ID, emails, names)
+		log.Printf("review: refreshed reviewers for %s -> %v", item.ID, emails)
+	}
+}
+
+// canDecide reports whether a session may act on an item: any of the
+// resolved space owners, or anyone on the REVIEW_ADMINS list.
 func (g *Gateway) canDecide(sess *SessionClaims, item *ReviewItem) bool {
-	email := strings.ToLower(sess.Email)
-	if item.ReviewerEmail != "" && email == item.ReviewerEmail {
+	if item.IsReviewer(sess.Email) {
 		return true
 	}
+	email := strings.ToLower(sess.Email)
 	for _, admin := range g.cfg.ReviewAdmins {
 		if email == admin {
 			return true
@@ -632,7 +681,7 @@ func (g *Gateway) ApproveItem(sess *SessionClaims, id string) (bool, string) {
 		return false, "条目不存在或已处理"
 	}
 	if !g.canDecide(sess, item) {
-		return false, "只有知识库所有者或管理员可以审批"
+		return false, "只有空间所有者或管理员可以审批"
 	}
 	return g.decideApprove(id, "web:"+sess.Email)
 }
@@ -644,7 +693,7 @@ func (g *Gateway) RejectItem(sess *SessionClaims, id, reason string) (bool, stri
 		return false, "条目不存在或已处理"
 	}
 	if !g.canDecide(sess, item) {
-		return false, "只有知识库所有者或管理员可以审批"
+		return false, "只有空间所有者或管理员可以审批"
 	}
 	return g.decideReject(id, reason, "web:"+sess.Email)
 }
@@ -818,44 +867,47 @@ func (g *Gateway) pushDingTalk(unionID, title, markdown string, buttons [][2]str
 	return nil
 }
 
-// notifyReviewerCard pushes the approval message to the KB reviewer: the
-// submission details plus one-tap 通过/拒绝 buttons linking to the signed
-// approval page. Best effort, fire and forget.
+// notifyReviewerCard pushes the approval message to every space owner: the
+// submission details plus one-tap 通过/拒绝 buttons linking to a signed
+// approval page personalized with the recipient's email. Best effort, fire
+// and forget.
 func (g *Gateway) notifyReviewerCard(item *ReviewItem) {
-	if g.dt == nil || g.cfg.DingTalkAgentID == "" || item.ReviewerEmail == "" {
+	if g.dt == nil || g.cfg.DingTalkAgentID == "" || len(item.ReviewerEmails) == 0 {
 		return
 	}
 	go func() {
-		unionID := g.uploaderUnionID(item.ReviewerEmail)
-		if unionID == "" {
-			log.Printf("review: no unionId bound for reviewer %s, card skipped", item.ReviewerEmail)
-			return
-		}
-		title := "文档审批提醒"
-		markdown := fmt.Sprintf(
-			"### 📋 %s\n\n**%s** 已提交审批，等待您处理\n\n"+
-				"**知识库**：%s\n\n**上传人**：%s\n\n**大小**：%s\n\n**时间**：%s\n\n"+
-				"---\n\n"+
-				"**[%s](%s)**\n\n"+
-				"**[%s](%s)**\n\n"+
-				"**[%s](%s)**\n\n"+
-				"<font color=#999999>也可到 WeKnora 网页端处理</font>",
-			title, displayTitle(item), kbLabel(item),
-			item.UploaderName, humanSize(item.BodySize),
-			item.CreatedAt.Format("2006-01-02 15:04"),
-			"查看审批文件", g.approveURL(item, "view"),
-			"通过并入库", g.approveURL(item, "approve"),
-			"拒绝", g.approveURL(item, "reject"))
-		fallback := fmt.Sprintf("您有一条文档审批待处理：%s（知识库%s，上传人 %s）。",
-			item.Title, kbLabel(item), item.UploaderName)
-		buttons := [][2]string{
-			{"通过并入库", g.approveURL(item, "approve")},
-			{"拒绝", g.approveURL(item, "reject")},
-		}
-		if err := g.pushDingTalk(unionID, title, markdown, buttons, fallback); err != nil {
-			log.Printf("review: reviewer push failed for %s: %v", item.ReviewerEmail, err)
-		} else {
-			log.Printf("review: approval push sent to reviewer %s for %s", item.ReviewerEmail, item.ID)
+		for _, ownerEmail := range item.ReviewerEmails {
+			unionID := g.uploaderUnionID(ownerEmail)
+			if unionID == "" {
+				log.Printf("review: no unionId bound for reviewer %s, card skipped", ownerEmail)
+				continue
+			}
+			title := "文档审批提醒"
+			markdown := fmt.Sprintf(
+				"### 📋 %s\n\n**%s** 已提交审批，等待您处理\n\n"+
+					"**知识库**：%s\n\n**上传人**：%s\n\n**大小**：%s\n\n**时间**：%s\n\n"+
+					"---\n\n"+
+					"**[%s](%s)**\n\n"+
+					"**[%s](%s)**\n\n"+
+					"**[%s](%s)**\n\n"+
+					"<font color=#999999>也可到 WeKnora 网页端处理</font>",
+				title, displayTitle(item), kbLabel(item),
+				item.UploaderName, humanSize(item.BodySize),
+				item.CreatedAt.Format("2006-01-02 15:04"),
+				"查看审批文件", g.approveURL(item, "view", ownerEmail),
+				"通过并入库", g.approveURL(item, "approve", ownerEmail),
+				"拒绝", g.approveURL(item, "reject", ownerEmail))
+			fallback := fmt.Sprintf("您有一条文档审批待处理：%s（知识库%s，上传人 %s）。",
+				item.Title, kbLabel(item), item.UploaderName)
+			buttons := [][2]string{
+				{"通过并入库", g.approveURL(item, "approve", ownerEmail)},
+				{"拒绝", g.approveURL(item, "reject", ownerEmail)},
+			}
+			if err := g.pushDingTalk(unionID, title, markdown, buttons, fallback); err != nil {
+				log.Printf("review: reviewer push failed for %s: %v", ownerEmail, err)
+			} else {
+				log.Printf("review: approval push sent to reviewer %s for %s", ownerEmail, item.ID)
+			}
 		}
 	}()
 }
@@ -896,17 +948,22 @@ func humanSize(n int64) string {
 
 // ---- one-tap approval tokens ----
 
-// actionTokenSig signs item|act|exp with the gateway's state key. The token
-// travels inside the DingTalk card to the reviewer only; presenting a valid
-// signature authorizes the decision, no web session required.
-func (g *Gateway) actionTokenSig(itemID, act string, exp int64) string {
+// actionTokenSig signs item|act|exp[|actor] with the gateway's state key.
+// The token travels inside the DingTalk card to a specific owner; actor
+// personalizes each owner's link so the audit trail records who tapped. An
+// empty actor reproduces the legacy pre-multi-owner signature, so links from
+// items held by older builds keep working.
+func (g *Gateway) actionTokenSig(itemID, act string, exp int64, actor string) string {
 	body := fmt.Sprintf("%s|%s|%d", itemID, act, exp)
+	if actor != "" {
+		body += "|" + actor
+	}
 	return b64(g.signer.mac(body))
 }
 
 // verifyActionToken checks act validity, expiry and signature. "view" is the
 // read-only variant that lets the DingTalk card open the original file.
-func (g *Gateway) verifyActionToken(itemID, act string, exp int64, sig string) bool {
+func (g *Gateway) verifyActionToken(itemID, act string, exp int64, actor, sig string) bool {
 	switch act {
 	case "approve", "reject", "view":
 	default:
@@ -915,15 +972,20 @@ func (g *Gateway) verifyActionToken(itemID, act string, exp int64, sig string) b
 	if exp <= 0 || time.Now().Unix() > exp {
 		return false
 	}
-	return hmac.Equal([]byte(g.actionTokenSig(itemID, act, exp)), []byte(sig))
+	return hmac.Equal([]byte(g.actionTokenSig(itemID, act, exp, actor)), []byte(sig))
 }
 
 // approveURL builds the one-tap approval link embedded in the DingTalk card.
-func (g *Gateway) approveURL(item *ReviewItem, act string) string {
+// actor is the owner email the card is addressed to, signed into the token.
+func (g *Gateway) approveURL(item *ReviewItem, act, actor string) string {
 	exp := time.Now().Add(g.cfg.ReviewTokenTTL).Unix()
-	sig := g.actionTokenSig(item.ID, act, exp)
-	return fmt.Sprintf("%s/sso/approve?item=%s&act=%s&exp=%d&sig=%s",
+	sig := g.actionTokenSig(item.ID, act, exp, actor)
+	u := fmt.Sprintf("%s/sso/approve?item=%s&act=%s&exp=%d&sig=%s",
 		g.cfg.PublicBaseURL, url.QueryEscape(item.ID), act, exp, url.QueryEscape(sig))
+	if actor != "" {
+		u += "&by=" + url.QueryEscape(actor)
+	}
+	return u
 }
 
 // uploaderUnionID reverses resolveEmail: synthetic addresses carry the

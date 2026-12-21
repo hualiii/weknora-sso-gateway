@@ -32,6 +32,9 @@ func main() {
 			log.Fatalf("review store: %v", err)
 		}
 		gw.review = reviews
+		// Items held before the space-owner upgrade recorded the KB creator
+		// as reviewer; re-resolve them against the tenant owner list.
+		gw.RefreshPendingReviewers()
 	}
 
 	log.Printf("env           %s", cfg.Env)

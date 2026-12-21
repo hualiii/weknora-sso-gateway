@@ -68,8 +68,9 @@ func newUpstreamRecorder(t *testing.T) *upstreamRecorder {
 		case strings.HasPrefix(r.URL.Path, "/api/v1/tenants/7/members"):
 			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{
 				"members": []map[string]any{
-					{"user_id": "user-42", "email": "ALICE@corp.com", "username": "Alice"},
-					{"user_id": "user-77", "email": "bob@corp.com", "username": "Bob"},
+					{"user_id": "user-42", "email": "ALICE@corp.com", "username": "Alice", "role": "owner"},
+					{"user_id": "user-77", "email": "bob@corp.com", "username": "Bob", "role": "owner"},
+					{"user_id": "user-88", "email": "carol@corp.com", "username": "Carol", "role": "contributor"},
 				},
 			}})
 		case strings.HasPrefix(r.URL.Path, "/api/v1/knowledge/kid-9"):
@@ -235,9 +236,16 @@ func TestInterceptHoldsFileUpload(t *testing.T) {
 		t.Errorf("uploader unresolved: %+v", item)
 	}
 	// Member list deliberately returns the email upper-cased; the resolved
-	// reviewer must be lower-cased so session matching works.
-	if item.ReviewerEmail != "alice@corp.com" || item.ReviewerName != "Alice" {
-		t.Errorf("reviewer mismatch: %+v", item)
+	// space owners must be lower-cased so session matching works, and every
+	// owner (not just the KB creator) lands in the reviewer list.
+	if len(item.ReviewerEmails) != 2 {
+		t.Fatalf("reviewer emails = %v, want 2 owners", item.ReviewerEmails)
+	}
+	if item.ReviewerEmails[0] != "alice@corp.com" || item.ReviewerEmails[1] != "bob@corp.com" {
+		t.Errorf("reviewer emails mismatch: %+v", item.ReviewerEmails)
+	}
+	if len(item.ReviewerNames) != 2 || item.ReviewerNames[0] != "Alice" || item.ReviewerNames[1] != "Bob" {
+		t.Errorf("reviewer names mismatch: %+v", item.ReviewerNames)
 	}
 	if item.Title != "spec.md" {
 		t.Errorf("title = %q, want spec.md", item.Title)
@@ -305,8 +313,8 @@ func TestLegacyManualUpdateResolvesKB(t *testing.T) {
 	if item.KBID != "kb-1" || item.Title != "旧版手册" {
 		t.Errorf("legacy resolution wrong: %+v", item)
 	}
-	if item.ReviewerEmail != "alice@corp.com" {
-		t.Errorf("reviewer = %q", item.ReviewerEmail)
+	if len(item.ReviewerEmails) != 2 || item.ReviewerEmails[0] != "alice@corp.com" {
+		t.Errorf("reviewer = %v", item.ReviewerEmails)
 	}
 }
 
@@ -477,6 +485,49 @@ func TestRejectAndPermissions(t *testing.T) {
 	}
 	if _, err := os.Stat(item.BodyFile); !os.IsNotExist(err) {
 		t.Errorf("spool must be deleted on reject, err=%v", err)
+	}
+}
+
+// Every space owner may decide — not just the KB creator. bob owns tenant 7
+// but neither uploaded the file nor created the KB, so this is the pure
+// multi-owner grant.
+func TestSecondSpaceOwnerCanDecide(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+
+	rec := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
+		`{"url":"https://example.com/m.pdf","title":"多所有者"}`, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hold failed: %d", rec.Code)
+	}
+	item := reviews.List(ReviewPending)[0]
+
+	// bob must see the item in the review console (reviewer visibility).
+	httpReq := httptest.NewRequest("GET", "/sso/review/api/items", nil)
+	httpReq.AddCookie(newTestSession(t, g, "bob@corp.com"))
+	rec2 := httptest.NewRecorder()
+	g.withSession(g.handleReviewItems)(rec2, httpReq)
+	var resp struct {
+		Data struct {
+			CanReview    bool `json:"can_review"`
+			PendingForMe int  `json:"pending_for_me"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !resp.Data.CanReview || resp.Data.PendingForMe != 1 {
+		t.Errorf("second owner payload = %+v", resp.Data)
+	}
+
+	// bob approves.
+	httpReq2 := httptest.NewRequest("POST", "/sso/review/api/items/"+item.ID+"/approve", nil)
+	httpReq2.AddCookie(newTestSession(t, g, "bob@corp.com"))
+	ok, msg := g.ApproveItem(g.sessionFrom(httpReq2), item.ID)
+	if !ok {
+		t.Fatalf("second owner approve failed: %s", msg)
+	}
+	if got := reviews.Get(item.ID); got.Status != ReviewApproved || got.DecidedBy != "web:bob@corp.com" {
+		t.Errorf("state after bob approve: %+v", got)
 	}
 }
 
@@ -788,7 +839,7 @@ func TestOneTapApprovalFlow(t *testing.T) {
 	item := reviews.List(ReviewPending)[0]
 
 	// Valid link → confirmation page with the item details.
-	pageURL := g.approveURL(item, "approve")
+	pageURL := g.approveURL(item, "approve", "alice@corp.com")
 	req := httptest.NewRequest("GET", pageURL, nil)
 	rec2 := httptest.NewRecorder()
 	g.handleApprovePage(rec2, req)
@@ -805,8 +856,9 @@ func TestOneTapApprovalFlow(t *testing.T) {
 	}
 
 	// Expired token → rejected.
-	expired := g.cfg.PublicBaseURL + fmt.Sprintf("/sso/approve?item=%s&act=approve&exp=%d&sig=%s",
-		item.ID, time.Now().Add(-time.Hour).Unix(), g.actionTokenSig(item.ID, "approve", time.Now().Add(-time.Hour).Unix()))
+	expiredExp := time.Now().Add(-time.Hour).Unix()
+	expired := g.cfg.PublicBaseURL + fmt.Sprintf("/sso/approve?item=%s&act=approve&exp=%d&sig=%s&by=%s",
+		item.ID, expiredExp, g.actionTokenSig(item.ID, "approve", expiredExp, "alice@corp.com"), "alice@corp.com")
 	rec4 := httptest.NewRecorder()
 	g.handleApprovePage(rec4, httptest.NewRequest("GET", expired, nil))
 	if !strings.Contains(rec4.Body.String(), "链接无效") {
@@ -854,7 +906,7 @@ func TestOneTapRejectFlow(t *testing.T) {
 	}
 	item := reviews.List(ReviewPending)[0]
 
-	pageURL := g.approveURL(item, "reject")
+	pageURL := g.approveURL(item, "reject", "bob@corp.com")
 	form := strings.TrimPrefix(pageURL, g.cfg.PublicBaseURL+"/sso/approve?") + "&reason=内容不符"
 	post := httptest.NewRequest("POST", "/sso/approve/confirm?"+form, nil)
 	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -886,7 +938,7 @@ func TestViewFileLink(t *testing.T) {
 	item := reviews.List(ReviewPending)[0]
 
 	// Pending → file bytes inline.
-	viewURL := g.approveURL(item, "view")
+	viewURL := g.approveURL(item, "view", "alice@corp.com")
 	req := httptest.NewRequest("GET", viewURL, nil)
 	rec2 := httptest.NewRecorder()
 	g.handleApprovePage(rec2, req)

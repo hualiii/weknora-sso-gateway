@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -67,8 +68,15 @@ type ReviewItem struct {
 	UploaderEmail string `json:"uploader_email"`
 	UploaderName  string `json:"uploader_name"`
 
-	// Reviewer is the KB creator resolved from the tenant member list;
-	// empty means "nobody matched" and only REVIEW_ADMINS may decide.
+	// Reviewers are the space (tenant) owners resolved from the tenant
+	// member list; a space may have several. Empty means "nobody matched"
+	// and only REVIEW_ADMINS may decide.
+	ReviewerEmails []string `json:"reviewer_emails,omitempty"`
+	ReviewerNames  []string `json:"reviewer_names,omitempty"`
+
+	// Deprecated: single-reviewer fields from before the space-owner model.
+	// Kept only so persisted items written by older builds still load; the
+	// values are folded into the slices at startup.
 	ReviewerEmail string `json:"reviewer_email,omitempty"`
 	ReviewerName  string `json:"reviewer_name,omitempty"`
 
@@ -142,9 +150,39 @@ func (s *ReviewStore) load() error {
 			log.Printf("review store: skipping corrupt item %s: %v", e.Name(), err)
 			continue
 		}
+		item.normalizeReviewers()
 		s.items[item.ID] = &item
 	}
 	return nil
+}
+
+// normalizeReviewers folds the deprecated single-reviewer fields into the
+// slice form so permission checks only ever look at ReviewerEmails.
+func (i *ReviewItem) normalizeReviewers() {
+	if len(i.ReviewerEmails) == 0 && i.ReviewerEmail != "" {
+		i.ReviewerEmails = []string{i.ReviewerEmail}
+		i.ReviewerNames = []string{i.ReviewerName}
+	}
+}
+
+// HasReviewer reports whether any space owner was resolved for the item.
+func (i *ReviewItem) HasReviewer() bool {
+	return len(i.ReviewerEmails) > 0 || i.ReviewerEmail != ""
+}
+
+// IsReviewer reports whether the (lower-cased) email belongs to one of the
+// resolved space owners.
+func (i *ReviewItem) IsReviewer(email string) bool {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return false
+	}
+	for _, e := range i.ReviewerEmails {
+		if strings.ToLower(e) == email {
+			return true
+		}
+	}
+	return i.ReviewerEmail != "" && strings.ToLower(i.ReviewerEmail) == email
 }
 
 // Create assigns an ID and persists the item. The caller has already spooled
@@ -243,6 +281,23 @@ func (s *ReviewStore) Finish(id string, status ReviewStatus, lastErr string) {
 	item.processing = false
 	_ = s.persistLocked(item)
 	s.removeBodyLocked(item)
+}
+
+// UpdateReviewers rewrites the resolved space owners of an item and
+// persists it. Used by the startup refresh for pending items recorded by
+// older builds under the KB-creator model.
+func (s *ReviewStore) UpdateReviewers(id string, emails, names []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item := s.items[id]
+	if item == nil {
+		return
+	}
+	item.ReviewerEmails = emails
+	item.ReviewerNames = names
+	item.ReviewerEmail = ""
+	item.ReviewerName = ""
+	_ = s.persistLocked(item)
 }
 
 // Release returns a claimed item to pending after a retryable replay failure,

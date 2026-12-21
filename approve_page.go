@@ -55,20 +55,22 @@ func renderApprovePage(title, bodyHTML string) string {
 	return fmt.Sprintf(approvePageShell, html.EscapeString(title), bodyHTML)
 }
 
-// parseActionToken extracts and verifies item/act/exp/sig from the request.
-// ParseForm merges URL query and urlencoded body, so the token works from
-// either the card link (GET) or the confirmation form (POST).
-func (g *Gateway) parseActionToken(r *http.Request) (string, string, bool) {
+// parseActionToken extracts and verifies item/act/exp/by/sig from the
+// request. ParseForm merges URL query and urlencoded body, so the token
+// works from either the card link (GET) or the confirmation form (POST).
+// `by` is the owner the link was signed for; legacy links carry none.
+func (g *Gateway) parseActionToken(r *http.Request) (string, string, string, bool) {
 	_ = r.ParseForm()
 	q := r.Form
 	itemID := q.Get("item")
 	act := q.Get("act")
 	exp, _ := parseUnix(q.Get("exp"))
+	actor := strings.TrimSpace(q.Get("by"))
 	sig := q.Get("sig")
-	if itemID == "" || !g.verifyActionToken(itemID, act, exp, sig) {
-		return "", "", false
+	if itemID == "" || !g.verifyActionToken(itemID, act, exp, actor, sig) {
+		return "", "", "", false
 	}
-	return itemID, act, true
+	return itemID, act, actor, true
 }
 
 func parseUnix(s string) (int64, bool) {
@@ -94,7 +96,7 @@ func parseUnix(s string) (int64, bool) {
 //=view variant streams the original file inline instead — that is what the
 // card's 查看审批文件 link points at.
 func (g *Gateway) handleApprovePage(w http.ResponseWriter, r *http.Request) {
-	itemID, act, ok := g.parseActionToken(r)
+	itemID, act, actor, ok := g.parseActionToken(r)
 	if !ok {
 		writeApproveState(w, "warn", "链接无效", "审批链接无效或已过期，请让上传者重新提交。")
 		return
@@ -134,6 +136,10 @@ func (g *Gateway) handleApprovePage(w http.ResponseWriter, r *http.Request) {
 		reasonBlock = `<div class="hint">拒绝原因（可留空，将通知上传者）：</div>
 <textarea name="reason" placeholder="例如：内容与知识库主题不符"></textarea>`
 	}
+	byField := ""
+	if actor != "" {
+		byField = `<input type="hidden" name="by" value="` + html.EscapeString(actor) + `">`
+	}
 
 	body := `<h1><span class="dot"></span>` + title + `</h1>
 <table>
@@ -148,14 +154,14 @@ func (g *Gateway) handleApprovePage(w http.ResponseWriter, r *http.Request) {
   <input type="hidden" name="item" value="` + html.EscapeString(item.ID) + `">
   <input type="hidden" name="act" value="` + action + `">
   <input type="hidden" name="exp" value="` + html.EscapeString(r.URL.Query().Get("exp")) + `">
-  <input type="hidden" name="sig" value="` + html.EscapeString(r.URL.Query().Get("sig")) + `">
+  <input type="hidden" name="sig" value="` + html.EscapeString(r.URL.Query().Get("sig")) + `">` + byField + `
   <button class="big ` + btnClass + `" type="submit">` + btnText + `</button>
 </form>
 <form method="post" action="/sso/approve/confirm">
   <input type="hidden" name="item" value="` + html.EscapeString(item.ID) + `">
   <input type="hidden" name="act" value="` + action + `">
   <input type="hidden" name="exp" value="` + html.EscapeString(r.URL.Query().Get("exp")) + `">
-  <input type="hidden" name="sig" value="` + html.EscapeString(r.URL.Query().Get("sig")) + `">
+  <input type="hidden" name="sig" value="` + html.EscapeString(r.URL.Query().Get("sig")) + `">` + byField + `
   <input type="hidden" name="cancel" value="1">
   <button class="big ghost" type="submit">取消，稍后处理</button>
 </form>`
@@ -167,7 +173,7 @@ func (g *Gateway) handleApprovePage(w http.ResponseWriter, r *http.Request) {
 // handleApproveConfirm executes the decision (token-gated) and renders the
 // result page.
 func (g *Gateway) handleApproveConfirm(w http.ResponseWriter, r *http.Request) {
-	itemID, act, ok := g.parseActionToken(r)
+	itemID, act, actor, ok := g.parseActionToken(r)
 	if !ok {
 		writeApproveState(w, "warn", "链接无效", "审批链接无效或已过期，请让上传者重新提交。")
 		return
@@ -182,12 +188,19 @@ func (g *Gateway) handleApproveConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Actor for the audit trail: personalized links carry the owner the card
+	// was signed for; legacy links fall back to a generic owner label.
+	dingtalkActor := "dingtalk:owner"
+	if actor != "" {
+		dingtalkActor = "dingtalk:" + actor
+	}
+
 	var outcome bool
 	var msg string
 	if act == "approve" {
-		outcome, msg = g.decideApprove(item.ID, "dingtalk:"+item.ReviewerEmail)
+		outcome, msg = g.decideApprove(item.ID, dingtalkActor)
 	} else {
-		outcome, msg = g.decideReject(item.ID, strings.TrimSpace(r.Form.Get("reason")), "dingtalk:"+item.ReviewerEmail)
+		outcome, msg = g.decideReject(item.ID, strings.TrimSpace(r.Form.Get("reason")), dingtalkActor)
 	}
 
 	if !outcome && strings.Contains(msg, "可重试") {

@@ -200,7 +200,7 @@ func (g *Gateway) handleReviewItems(w http.ResponseWriter, r *http.Request) {
 		if item.UploaderEmail != "" && item.UploaderEmail == email {
 			mine = append(mine, item)
 		}
-		canSee := isAdmin || item.ReviewerEmail == "" || item.ReviewerEmail == email
+		canSee := isAdmin || !item.HasReviewer() || item.IsReviewer(email)
 		if canSee {
 			items = append(items, item)
 			if item.Status == ReviewPending && g.canDecide(sess, item) {
@@ -239,7 +239,7 @@ func (g *Gateway) handleReviewItemAction(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !g.canDecide(sess, item) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "message": "只有知识库所有者或管理员可以操作"})
+		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "message": "只有空间所有者或管理员可以操作"})
 		return
 	}
 
@@ -307,7 +307,7 @@ func (g *Gateway) serveSpool(w http.ResponseWriter, r *http.Request, item *Revie
 // 文件 link, gated by the same HMAC token family (act=view) and rendered
 // inline so DingTalk previews it natively.
 func (g *Gateway) handleApproveFile(w http.ResponseWriter, r *http.Request) {
-	itemID, act, ok := g.parseActionToken(r)
+	itemID, act, _, ok := g.parseActionToken(r)
 	if !ok || act != "view" {
 		http.Error(w, "链接无效或已过期", http.StatusForbidden)
 		return
