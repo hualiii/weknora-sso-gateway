@@ -90,13 +90,53 @@ func (g *Gateway) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	params := url.Values{}
 	params.Set("client_id", g.cfg.DingTalkAppKey)
-	params.Set("redirect_uri", g.cfg.PublicBaseURL+"/sso/callback")
+	params.Set("redirect_uri", g.callbackFor(r))
 	params.Set("response_type", "code")
 	params.Set("scope", "openid")
 	params.Set("state", state)
 	params.Set("prompt", "consent")
 
 	http.Redirect(w, r, dingTalkAuthorizeURL+"?"+params.Encode(), http.StatusFound)
+}
+
+// callbackFor builds the DingTalk redirect_uri from the request origin so the
+// browser stays on the address it opened WeKnora with (127.0.0.1:8080,
+// localhost:8088, ...). WeKnora's login page now sends the authorize request
+// same-origin, so the Host header is exactly the origin the user browses.
+//
+// The host must be in AllowedRedirectHosts — the same list that guards the
+// WeKnora-side redirect_uri — otherwise a crafted Host header could aim the
+// DingTalk code at an attacker's machine; anything else falls back to
+// PUBLIC_BASE_URL (the fixed registered address).
+func (g *Gateway) callbackFor(r *http.Request) string {
+	scheme := "http"
+	if p := r.Header.Get("X-Forwarded-Proto"); p != "" {
+		scheme = p
+	} else if r.TLS != nil {
+		scheme = "https"
+	}
+	if u, err := url.Parse(scheme + "://" + r.Host + "/sso/callback"); err == nil && g.hostAllowed(u.Hostname()) {
+		return u.String()
+	}
+	return g.cfg.PublicBaseURL + "/sso/callback"
+}
+
+// hostAllowed reports whether hostname is covered by AllowedRedirectHosts
+// ("*.example.com" permits subdomains).
+func (g *Gateway) hostAllowed(host string) bool {
+	host = strings.ToLower(host)
+	for _, allowed := range g.cfg.AllowedRedirectHosts {
+		if strings.HasPrefix(allowed, "*.") {
+			if strings.HasSuffix(host, allowed[1:]) || host == allowed[2:] {
+				return true
+			}
+			continue
+		}
+		if host == allowed {
+			return true
+		}
+	}
+	return false
 }
 
 // handleCallback finishes the DingTalk leg and hands a single-use code back to
@@ -325,18 +365,7 @@ func (g *Gateway) redirectAllowed(raw string) bool {
 	}
 
 	host := strings.ToLower(parsed.Hostname())
-	for _, allowed := range g.cfg.AllowedRedirectHosts {
-		if strings.HasPrefix(allowed, "*.") {
-			if strings.HasSuffix(host, allowed[1:]) || host == allowed[2:] {
-				return true
-			}
-			continue
-		}
-		if host == allowed {
-			return true
-		}
-	}
-	return false
+	return g.hostAllowed(host)
 }
 
 func sanitizeIdent(s string) string {

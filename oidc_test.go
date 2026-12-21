@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 // The redirect_uri WeKnora sends points at the native frontend (port 80),
 // not at the gateway (:8081). The check must therefore compare hosts only.
@@ -46,5 +50,58 @@ func TestRedirectAllowedWildcard(t *testing.T) {
 	}
 	if g.redirectAllowed("http://example.com.evil.com/cb") {
 		t.Error("lookalike host must be denied")
+	}
+}
+
+// The DingTalk callback follows the origin the user browses WeKnora on, so the
+// same install works at 127.0.0.1:8080, localhost:8088 or whatever address the
+// page was opened from. Unknown hosts must fall back to PUBLIC_BASE_URL.
+func TestCallbackForFollowsRequestOrigin(t *testing.T) {
+	g := &Gateway{cfg: &Config{
+		PublicBaseURL:        "http://192.168.23.128:8080",
+		AllowedRedirectHosts: []string{"localhost", "127.0.0.1", "192.168.23.128"},
+	}}
+
+	cases := []struct {
+		name string
+		req  *http.Request
+		want string
+	}{
+		{
+			name: "loopback with port",
+			req:  httptest.NewRequest("GET", "http://127.0.0.1:8080/sso/authorize", nil),
+			want: "http://127.0.0.1:8080/sso/callback",
+		},
+		{
+			name: "localhost default port",
+			req:  httptest.NewRequest("GET", "http://localhost/sso/authorize", nil),
+			want: "http://localhost/sso/callback",
+		},
+		{
+			name: "lan ip",
+			req:  httptest.NewRequest("GET", "http://192.168.23.128:8080/sso/authorize", nil),
+			want: "http://192.168.23.128:8080/sso/callback",
+		},
+		{
+			name: "unknown host falls back to PUBLIC_BASE_URL",
+			req:  httptest.NewRequest("GET", "http://evil.example.com/sso/authorize", nil),
+			want: "http://192.168.23.128:8080/sso/callback",
+		},
+		{
+			name: "x-forwarded-proto https wins",
+			req: func() *http.Request {
+				r := httptest.NewRequest("GET", "http://127.0.0.1:8080/sso/authorize", nil)
+				r.Header.Set("X-Forwarded-Proto", "https")
+				return r
+			}(),
+			want: "https://127.0.0.1:8080/sso/callback",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := g.callbackFor(tc.req); got != tc.want {
+				t.Errorf("callbackFor = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
