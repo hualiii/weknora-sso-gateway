@@ -242,6 +242,48 @@ func (d *DingTalk) applyUserDetail(ctx context.Context, token string, p *Profile
 	return nil
 }
 
+// NotifyUser sends a corp work notification (工作通知) to one user via
+// asyncsend_v2. Requires the micro-app's AgentId; callers degrade to a log
+// line when DINGTALK_AGENT_ID is unset.
+func (d *DingTalk) NotifyUser(ctx context.Context, agentID, unionID, text string) error {
+	token, err := d.corpAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	userID, err := d.userIDByUnionID(ctx, token, unionID)
+	if err != nil {
+		return err
+	}
+
+	url := fmt.Sprintf("%s/topapi/message/corpconversation/asyncsend_v2?access_token=%s", dingTalkOAPI, token)
+	body, _ := json.Marshal(map[string]any{
+		"agent_id":    agentID,
+		"userid_list": userID,
+		"msg": map[string]any{
+			"msgtype": "text",
+			"text":    map[string]string{"content": text},
+		},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	var out struct {
+		ErrCode int    `json:"errcode"`
+		ErrMsg  string `json:"errmsg"`
+		TaskID  int64  `json:"task_id"`
+	}
+	if err := d.doJSON(req, &out); err != nil {
+		return err
+	}
+	if out.ErrCode != 0 {
+		return fmt.Errorf("dingtalk asyncsend_v2 failed: errcode=%d errmsg=%s", out.ErrCode, out.ErrMsg)
+	}
+	return nil
+}
+
 func (d *DingTalk) doJSON(req *http.Request, out any) error {
 	resp, err := d.client.Do(req)
 	if err != nil {

@@ -67,6 +67,19 @@ const oidcOriginHook = `<script id="sso-gateway-origin-hook">
 </script>`
 
 func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
+	// KB ingestion calls are held for creator review before they ever reach
+	// WeKnora. Must run before the login guard so review items are captured
+	// regardless of the allowlist.
+	if g.interceptReview(w, r) {
+		return
+	}
+
+	// Status polls for the synthetic review ids the holds hand out; keeps the
+	// upload panel calm (spinner → done/cancelled) instead of erroring.
+	if g.handleKnowledgeBatchPoll(w, r) {
+		return
+	}
+
 	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/login" {
 		if !g.passwordLoginAllowed(r) {
 			log.Printf("password login blocked for a non-allowlisted account")
@@ -110,6 +123,14 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 					resp.Header.Set("Location", rewritten)
 				}
 			}
+			// Injected page assets (review menu, login tweaks) must never be
+			// stuck behind a cached HTML snapshot: force browsers to
+			// revalidate the document on every navigation.
+			if isHTMLNavigation(r) {
+				resp.Header.Set("Cache-Control", "no-cache")
+				resp.Header.Set("Pragma", "no-cache")
+				resp.Header.Del("Expires")
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -125,7 +146,7 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	writer := newInjectWriter(w)
 	proxy.ServeHTTP(writer, r)
-	writer.finish(g.cfg.HidePasswordForm)
+	writer.finish(g.cfg.HidePasswordForm, g.reviewInjectedAssets())
 }
 
 // rewriteLocationToBrowsingOrigin turns an absolute Location that points at
@@ -246,7 +267,7 @@ func (w *injectWriter) Flush() {
 	}
 }
 
-func (w *injectWriter) finish(hidePasswordForm bool) {
+func (w *injectWriter) finish(hidePasswordForm bool, reviewAssets string) {
 	if !w.buffering {
 		return
 	}
@@ -254,10 +275,12 @@ func (w *injectWriter) finish(hidePasswordForm bool) {
 	if idx := strings.LastIndex(body, "</head>"); idx >= 0 {
 		// The origin hook always goes in — it is what keeps the DingTalk
 		// jump on the browsing origin. The password-form CSS is optional.
+		// The review menu assets ride along when the feature is enabled.
 		inject := oidcOriginHook
 		if hidePasswordForm {
 			inject += hideLoginCSS
 		}
+		inject += reviewAssets
 		body = body[:idx] + inject + body[idx:]
 	}
 	// The upstream's Content-Length only lands in the header map once the

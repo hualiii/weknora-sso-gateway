@@ -1,0 +1,813 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path"
+	"strings"
+	"time"
+)
+
+// ingestionMatch describes a request the review feature holds back.
+type ingestionMatch struct {
+	KBID string
+	Kind string // file | url | manual | manual-update | faq | wiki
+}
+
+// shouldIntercept matches the WeKnora ingestion routes the gateway must hold.
+// Mirrors internal/router/routes_knowledge.go:
+//
+//	POST /api/v1/knowledge-bases/{id}/knowledge/file|url|manual
+//	POST /api/v1/knowledge-bases/{id}/faq/entry|entries
+//	POST /api/v1/knowledgebase/{kb_id}/wiki/pages        (note: knowledgebase, not knowledge-bases)
+//	PUT  /api/v1/knowledge-bases/{id}/knowledge/manual/{kid}  (+ legacy /api/v1/knowledge/manual/{kid})
+//
+// Deliberately NOT matched: reparse/batch-reparse (retry of already ingested
+// documents), FAQ entry edits (PUT/PATCH of existing content), deletes, moves.
+func shouldIntercept(method, rawPath string) *ingestionMatch {
+	seg := strings.Split(strings.Trim(rawPath, "/"), "/")
+	// 0    1    2                3            4        5
+	// api  v1   knowledge-bases  {id}         knowledge  file|url|manual
+	// api  v1   knowledge-bases  {id}         faq        entry|entries
+	// api  v1   knowledgebase    {kb_id}      wiki       pages
+	// api  v1   knowledge        manual       {kid}      (legacy update)
+	if len(seg) < 5 || seg[0] != "api" || seg[1] != "v1" {
+		return nil
+	}
+
+	switch {
+	case seg[2] == "knowledge-bases" && seg[4] == "knowledge" && len(seg) >= 6:
+		switch {
+		case method == http.MethodPost && seg[5] == "file" && len(seg) == 6:
+			return &ingestionMatch{KBID: seg[3], Kind: "file"}
+		case method == http.MethodPost && seg[5] == "url" && len(seg) == 6:
+			return &ingestionMatch{KBID: seg[3], Kind: "url"}
+		case method == http.MethodPost && seg[5] == "manual" && len(seg) == 6:
+			return &ingestionMatch{KBID: seg[3], Kind: "manual"}
+		case method == http.MethodPut && seg[5] == "manual" && len(seg) == 7:
+			// The publish transition (…/knowledge/manual/{kid}); the body
+			// check (status=publish) happens after spooling.
+			return &ingestionMatch{KBID: seg[3], Kind: "manual-update"}
+		}
+	case seg[2] == "knowledge-bases" && seg[4] == "faq" && len(seg) == 6:
+		if method == http.MethodPost && (seg[5] == "entry" || seg[5] == "entries") {
+			return &ingestionMatch{KBID: seg[3], Kind: "faq"}
+		}
+	case seg[2] == "knowledgebase" && seg[4] == "wiki" && len(seg) == 6:
+		if method == http.MethodPost && seg[5] == "pages" {
+			return &ingestionMatch{KBID: seg[3], Kind: "wiki"}
+		}
+	case seg[2] == "knowledge" && seg[3] == "manual" && len(seg) == 5:
+		// Legacy alias PUT /api/v1/knowledge/manual/{kid}.
+		if method == http.MethodPut {
+			return &ingestionMatch{Kind: "manual-update"}
+		}
+	}
+	return nil
+}
+
+// interceptReview is the proxy-side hook. It returns true when the request was
+// handled (held for review, or rejected outright) and false when it should
+// flow to the upstream unchanged.
+func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
+	if g.cfg == nil || !g.cfg.ReviewEnabled || g.review == nil {
+		return false
+	}
+	match := shouldIntercept(r.Method, r.URL.Path)
+	if match == nil {
+		return false
+	}
+
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		// No credentials to replay later; let the upstream answer natively.
+		return false
+	}
+
+	// Spool first: every decision below needs the bytes, and pass-through
+	// cases get them back via the restore hook.
+	finalize, restore, spoolPath, overLimit, err := g.review.spoolBody(r)
+	if err != nil {
+		log.Printf("review: spool failed for %s: %v", r.URL.Path, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"success": false, "message": "审核暂存失败，请稍后重试",
+		})
+		return true
+	}
+	if overLimit {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"success": false,
+			"message": fmt.Sprintf("文件超过审核上限 %dMB，请压缩后上传或联系管理员", g.cfg.ReviewMaxBodyMB),
+		})
+		return true
+	}
+	r.Body = http.NoBody // consumed by the spool; restore() overrides it
+
+	// Manual knowledge only needs review when it publishes (drafts are not
+	// parsed and never enter the index). Restore the body and pass through.
+	if match.Kind == "manual" || match.Kind == "manual-update" {
+		if !spoolSaysPublish(spoolPath) {
+			restore()
+			return false
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	status, uploader := g.fetchUploader(ctx, auth)
+	if status == http.StatusUnauthorized {
+		// The bearer is already dead — pass through so WeKnora answers with
+		// its native 401 instead of us parking an unreplayable item.
+		restore()
+		return false
+	}
+
+	// Legacy manual updates only name a knowledge id; walk it back to the KB.
+	kbID := match.KBID
+	var knowledgeTitle string
+	if kbID == "" {
+		kbID, knowledgeTitle = g.resolveKBFromKnowledge(ctx, auth, knowledgeIDFromPath(r.URL.Path))
+	}
+
+	kb := g.fetchKB(ctx, auth, r.Header.Get("X-Tenant-ID"), kbID)
+	reviewerEmail, reviewerName := g.resolveReviewer(ctx, auth, kb)
+
+	bodyFile, bodySize, err := finalize()
+	if err != nil {
+		log.Printf("review: finalize failed for %s: %v", r.URL.Path, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"success": false, "message": "审核暂存失败，请稍后重试",
+		})
+		return true
+	}
+
+	// Title extraction reads the finalized spool (the temp path was renamed
+	// away by finalize).
+	title := extractTitle(match.Kind, bodyFile, r.Header.Get("Content-Type"))
+	title = firstNonEmpty(title, knowledgeTitle)
+	contentHash := hashContent(match.Kind, bodyFile, r.Header.Get("Content-Type"))
+
+	// Duplicate guard: identical content already pending in this KB mirrors
+	// the original instead of queueing again.
+	if dup := g.review.FindPendingDuplicate(kbID, contentHash); dup != nil {
+		_ = os.Remove(bodyFile)
+		log.Printf("review: duplicate of %s blocked (kb=%s uploader=%s)", dup.ID, kbID, uploader.Email)
+		writeHoldResponse(w, holdResponse{
+			ItemID:  dup.ID,
+			Status:  "pending",
+			Message: fmt.Sprintf("《%s》已在审批中，请勿重复提交，等待审核结果即可", title),
+		})
+		return true
+	}
+
+	item := &ReviewItem{
+		KBID:          kbID,
+		KBName:        kb.Name,
+		KBType:        kb.Type,
+		Method:        r.Method,
+		Path:          r.URL.Path,
+		Query:         r.URL.RawQuery,
+		ContentType:   r.Header.Get("Content-Type"),
+		AuthHeader:    auth,
+		TenantID:      firstNonEmpty(r.Header.Get("X-Tenant-ID"), kb.TenantID),
+		BodyFile:      bodyFile,
+		BodySize:      bodySize,
+		Title:         title,
+		ContentHash:   contentHash,
+		UploaderID:    uploader.ID,
+		UploaderEmail: uploader.Email,
+		UploaderName:  uploader.Name,
+		ReviewerEmail: reviewerEmail,
+		ReviewerName:  reviewerName,
+	}
+	if err := g.review.Create(item); err != nil {
+		_ = os.Remove(bodyFile)
+		log.Printf("review: persist failed for %s: %v", r.URL.Path, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"success": false, "message": "审核登记失败，请稍后重试",
+		})
+		return true
+	}
+
+	log.Printf("review: held %s %s kb=%s uploader=%s reviewer=%s size=%d id=%s",
+		r.Method, r.URL.Path, kbID, uploader.Email, reviewerEmail, bodySize, item.ID)
+
+	reviewer := reviewerLabel(item)
+	writeHoldResponse(w, holdResponse{
+		ItemID:  item.ID,
+		Status:  "pending",
+		Message: fmt.Sprintf("已提交审批：《%s》 待知识库%s所有者%s审核，通过后自动入库", title, kbLabel(item), reviewer),
+	})
+	return true
+}
+
+// holdResponse is the body for a held ingestion. It is deliberately shaped
+// like a successful WeKnora upload (HTTP 200, success:true, data.id) so the
+// SPA's upload panel treats it as a normal completed transfer instead of an
+// error — the panel then tracks the synthetic knowledge id through the
+// gateway's /knowledge/batch polling hook. `code` marks it for the injected
+// toast, which announces 已提交审批.
+type holdResponse struct {
+	ItemID  string
+	Status  string
+	Message string
+}
+
+func writeHoldResponse(w http.ResponseWriter, h holdResponse) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"code":    "PENDING_REVIEW",
+		"message": h.Message,
+		"data": map[string]any{
+			"id":           "gw-review-" + h.ItemID,
+			"parse_status": h.Status,
+		},
+	})
+}
+
+// gwReviewIDPrefix marks the synthetic knowledge ids the gateway hands out
+// for held uploads. The SPA polls /api/v1/knowledge/batch with them; the
+// gateway answers with a status row that drives the upload panel.
+const gwReviewIDPrefix = "gw-review-"
+
+// syntheticPollRow maps a held item's state onto the panel's parse_status
+// vocabulary: pending keeps the row "parsing" (a calm spinner), approval
+// finishes it green, rejection/expiry surfaces why in error_message.
+func (g *Gateway) syntheticPollRow(item *ReviewItem) map[string]any {
+	row := map[string]any{
+		"id":           gwReviewIDPrefix + item.ID,
+		"file_name":    item.Title,
+		"parse_status": "pending",
+	}
+	switch item.Status {
+	case ReviewApproved:
+		row["parse_status"] = "completed"
+	case ReviewRejected:
+		row["parse_status"] = "cancelled"
+		row["error_message"] = "审核未通过：" + item.LastError
+	case ReviewExpired:
+		row["parse_status"] = "failed"
+		row["error_message"] = "等待审批超时（登录凭证失效），请重新上传"
+	}
+	return row
+}
+
+// handleKnowledgeBatchPoll intercepts GET /api/v1/knowledge/batch when the
+// requested ids include the gateway's synthetic gw-review-* ids. Real ids are
+// answered by the upstream as usual; synthetic ones get status rows from the
+// review queue so the upload panel tracks held uploads without errors.
+// Returns false when the request carries no synthetic ids (normal proxying).
+func (g *Gateway) handleKnowledgeBatchPoll(w http.ResponseWriter, r *http.Request) bool {
+	if g.cfg == nil || !g.cfg.ReviewEnabled || g.review == nil {
+		return false
+	}
+	if r.URL.Path != "/api/v1/knowledge/batch" {
+		return false
+	}
+	ids := r.URL.Query()["ids"]
+	var gwIDs, realIDs []string
+	for _, id := range ids {
+		if strings.HasPrefix(id, gwReviewIDPrefix) {
+			gwIDs = append(gwIDs, strings.TrimPrefix(id, gwReviewIDPrefix))
+		} else {
+			realIDs = append(realIDs, id)
+		}
+	}
+	if len(gwIDs) == 0 {
+		return false
+	}
+
+	rows := make([]map[string]any, 0, len(ids))
+	if len(realIDs) > 0 {
+		if upstreamRows := g.forwardKnowledgeBatch(r, realIDs); upstreamRows != nil {
+			rows = append(rows, upstreamRows...)
+		}
+	}
+	for _, id := range gwIDs {
+		item := g.review.Get(id)
+		if item == nil {
+			rows = append(rows, map[string]any{"id": gwReviewIDPrefix + id, "parse_status": "deleted"})
+			continue
+		}
+		rows = append(rows, g.syntheticPollRow(item))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": rows})
+	return true
+}
+
+// forwardKnowledgeBatch proxies a batch query for real ids to the upstream.
+// Returns nil on any failure — the panel tolerates a missing chunk.
+func (g *Gateway) forwardKnowledgeBatch(r *http.Request, realIDs []string) []map[string]any {
+	q := r.URL.Query()
+	q["ids"] = realIDs
+	target := strings.TrimRight(g.cfg.Upstream, "/") + "/api/v1/knowledge/batch?" + q.Encode()
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
+	if err != nil {
+		return nil
+	}
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+	if tenant := r.Header.Get("X-Tenant-ID"); tenant != "" {
+		req.Header.Set("X-Tenant-ID", tenant)
+	}
+	resp, err := upstreamClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var out struct {
+		Success bool             `json:"success"`
+		Data    []map[string]any `json:"data"`
+	}
+	if json.Unmarshal(raw, &out) != nil {
+		return nil
+	}
+	return out.Data
+}
+
+// hashContent fingerprints the payload for duplicate detection: the file
+// part's bytes for uploads, the raw body for JSON ingestion.
+func hashContent(kind, bodyFile, contentType string) string {
+	h := sha256.New()
+	if kind == "file" {
+		if f, err := os.Open(bodyFile); err == nil {
+			defer f.Close()
+			if part := firstFilePart(f, contentType); part != nil {
+				defer part.Close()
+				_, _ = io.Copy(h, part)
+				return hex.EncodeToString(h.Sum(nil))
+			}
+		}
+	}
+	raw, err := os.ReadFile(bodyFile)
+	if err != nil {
+		return ""
+	}
+	h.Write(raw)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// firstFilePart streams to the first multipart part carrying a filename.
+func firstFilePart(f *os.File, contentType string) *multipart.Part {
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil || params["boundary"] == "" {
+		return nil
+	}
+	reader := multipart.NewReader(f, params["boundary"])
+	for {
+		part, err := reader.NextPart()
+		if err != nil {
+			return nil
+		}
+		if part.FileName() != "" {
+			return part
+		}
+		part.Close()
+	}
+}
+
+func displayTitle(item *ReviewItem) string {
+	if item.Title != "" {
+		return fmt.Sprintf("《%s》", item.Title)
+	}
+	return "上传内容"
+}
+
+func kbLabel(item *ReviewItem) string {
+	if item.KBName != "" {
+		return fmt.Sprintf("「%s」", item.KBName)
+	}
+	return ""
+}
+
+func reviewerLabel(item *ReviewItem) string {
+	if item.ReviewerName != "" {
+		return fmt.Sprintf("「%s」", item.ReviewerName)
+	}
+	if item.ReviewerEmail != "" {
+		return fmt.Sprintf("「%s」", item.ReviewerEmail)
+	}
+	return "管理员"
+}
+
+// spoolSaysPublish reads status out of a spooled manual-knowledge JSON body.
+// Draft content never parses, so drafts pass through unintercepted.
+func spoolSaysPublish(spoolPath string) bool {
+	f, err := os.Open(spoolPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(f).Decode(&payload); err != nil {
+		return false
+	}
+	return strings.EqualFold(payload.Status, "publish")
+}
+
+// knowledgeIDFromPath extracts {kid} from .../knowledge/manual/{kid}.
+func knowledgeIDFromPath(rawPath string) string {
+	seg := strings.Split(strings.Trim(rawPath, "/"), "/")
+	return seg[len(seg)-1]
+}
+
+// resolveKBFromKnowledge walks a knowledge id back to its KB (legacy update
+// paths carry no KB in the URL).
+func (g *Gateway) resolveKBFromKnowledge(ctx context.Context, auth, kid string) (string, string) {
+	var out struct {
+		Success bool `json:"success"`
+		Data    struct {
+			KnowledgeBaseID string `json:"knowledge_base_id"`
+			Title           string `json:"title"`
+			FileName        string `json:"file_name"`
+		} `json:"data"`
+	}
+	if status, ok := g.upstreamGet(ctx, auth, "", "/api/v1/knowledge/"+kid, &out); !ok || status != http.StatusOK || !out.Success {
+		return "", ""
+	}
+	return out.Data.KnowledgeBaseID, firstNonEmpty(out.Data.Title, out.Data.FileName)
+}
+
+// ---- upstream metadata ----
+
+type uploaderInfo struct {
+	ID    string
+	Email string
+	Name  string
+}
+
+type kbInfo struct {
+	Name     string
+	Type     string
+	TenantID string
+	Creator  string
+}
+
+// fetchUploader asks WeKnora who the caller is. WeKnora validates its own
+// JWT; the gateway never needs JWT_SECRET. The user lives under data.user
+// (data also carries tenant/memberships). No tenant header is sent: /auth/me
+// is identity-level.
+func (g *Gateway) fetchUploader(ctx context.Context, auth string) (int, uploaderInfo) {
+	var out struct {
+		Success bool `json:"success"`
+		Data    struct {
+			ID       string `json:"id"`
+			Email    string `json:"email"`
+			Username string `json:"username"`
+			Nickname string `json:"nickname"`
+			User     struct {
+				ID       string `json:"id"`
+				Email    string `json:"email"`
+				Username string `json:"username"`
+				Nickname string `json:"nickname"`
+			} `json:"user"`
+		} `json:"data"`
+	}
+	status, ok := g.upstreamGet(ctx, auth, "", "/api/v1/auth/me", &out)
+	if !ok || !out.Success {
+		return status, uploaderInfo{}
+	}
+	id := firstNonEmpty(out.Data.User.ID, out.Data.ID)
+	email := strings.ToLower(firstNonEmpty(out.Data.User.Email, out.Data.Email))
+	name := firstNonEmpty(out.Data.User.Username, out.Data.User.Nickname, out.Data.Username, out.Data.Nickname, email)
+	return status, uploaderInfo{ID: id, Email: email, Name: name}
+}
+
+func (g *Gateway) fetchKB(ctx context.Context, auth, tenantID, kbID string) kbInfo {
+	info := kbInfo{TenantID: tenantID}
+	if kbID == "" {
+		return info
+	}
+	var out struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Name      string `json:"name"`
+			Type      string `json:"type"`
+			TenantID  uint64 `json:"tenant_id"`
+			CreatorID string `json:"creator_id"`
+		} `json:"data"`
+	}
+	// The tenant header matters: WeKnora resolves the caller's role from it
+	// (falling back to the JWT claim), and a caller browsing workspace B
+	// cannot read workspace A's KB without it.
+	if status, ok := g.upstreamGet(ctx, auth, tenantID, "/api/v1/knowledge-bases/"+kbID, &out); !ok || status != http.StatusOK || !out.Success {
+		log.Printf("review: kb detail %s failed (status %d)", kbID, status)
+		return info
+	}
+	info.Name = out.Data.Name
+	info.Type = out.Data.Type
+	info.Creator = out.Data.CreatorID
+	if info.TenantID == "" {
+		info.TenantID = fmt.Sprintf("%d", out.Data.TenantID)
+	}
+	return info
+}
+
+// resolveReviewer maps the KB creator to an email the gateway can match
+// against its session cookies (WeKnora emails are exactly the identities this
+// gateway issued). Falls back to empty when the creator cannot be found among
+// tenant members, in which case only REVIEW_ADMINS may decide.
+func (g *Gateway) resolveReviewer(ctx context.Context, auth string, kb kbInfo) (string, string) {
+	if kb.Creator == "" || kb.TenantID == "" {
+		return "", ""
+	}
+	var out struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Members []struct {
+				UserID   string `json:"user_id"`
+				Email    string `json:"email"`
+				Username string `json:"username"`
+			} `json:"members"`
+		} `json:"data"`
+	}
+	// Members are paginated; walk pages until the creator shows up. The
+	// tenant header is mandatory here: the KB lives in kb.TenantID and the
+	// uploader's JWT claim may point at a different workspace they are
+	// browsing, which would make WeKnora reject the cross-workspace read.
+	const pageSize = 100
+	for page := 1; page <= 20; page++ {
+		url := fmt.Sprintf("/api/v1/tenants/%s/members?page=%d&page_size=%d", kb.TenantID, page, pageSize)
+		if status, ok := g.upstreamGet(ctx, auth, kb.TenantID, url, &out); !ok || status != http.StatusOK {
+			log.Printf("review: members lookup tenant=%s failed (status %d), reviewer falls back to admins", kb.TenantID, status)
+			return "", ""
+		}
+		for _, m := range out.Data.Members {
+			if m.UserID == kb.Creator {
+				return strings.ToLower(strings.TrimSpace(m.Email)), m.Username
+			}
+		}
+		if len(out.Data.Members) < pageSize {
+			break
+		}
+	}
+	log.Printf("review: creator %s not found among tenant %s members, reviewer falls back to admins", kb.Creator, kb.TenantID)
+	return "", ""
+}
+
+// upstreamGet performs an authenticated GET against the upstream (frontend
+// nginx proxies /api/ to the app container) and decodes the JSON response.
+// tenantID, when non-empty, rides along as X-Tenant-ID because WeKnora's
+// auth middleware resolves the caller's workspace from it before falling
+// back to the JWT claim. Returns the HTTP status plus whether the round trip
+// and decode succeeded.
+func (g *Gateway) upstreamGet(ctx context.Context, auth, tenantID, urlPath string, out any) (int, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(g.cfg.Upstream, "/")+urlPath, nil)
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("Authorization", auth)
+	req.Header.Set("X-Requested-With", "sso-gateway")
+	if tenantID != "" {
+		req.Header.Set("X-Tenant-ID", tenantID)
+	}
+	resp, err := upstreamClient.Do(req)
+	if err != nil {
+		log.Printf("review: upstream get %s failed: %v", urlPath, err)
+		return 0, false
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return resp.StatusCode, false
+	}
+	if json.Unmarshal(raw, out) != nil {
+		log.Printf("review: upstream get %s returned undecodable body (status %d): %s", urlPath, resp.StatusCode, truncate(string(raw), 200))
+		return resp.StatusCode, false
+	}
+	return resp.StatusCode, true
+}
+
+// upstreamClient is separate from the DingTalk client: uploads replay through
+// it and can legitimately take minutes for large files.
+var upstreamClient = &http.Client{Timeout: 10 * time.Minute}
+
+// ---- decisions ----
+
+// canDecide reports whether a session may act on an item: the resolved KB
+// creator, or anyone on the REVIEW_ADMINS list.
+func (g *Gateway) canDecide(sess *SessionClaims, item *ReviewItem) bool {
+	email := strings.ToLower(sess.Email)
+	if item.ReviewerEmail != "" && email == item.ReviewerEmail {
+		return true
+	}
+	for _, admin := range g.cfg.ReviewAdmins {
+		if email == admin {
+			return true
+		}
+	}
+	return false
+}
+
+// ApproveItem replays the held request against the upstream with the
+// uploader's captured credentials. On success the upload enters WeKnora
+// exactly as it would have without the gateway in the middle.
+func (g *Gateway) ApproveItem(sess *SessionClaims, id string) (bool, string) {
+	item := g.review.Claim(id)
+	if item == nil {
+		return false, "条目不存在或已处理"
+	}
+	if !g.canDecide(sess, item) {
+		g.review.Release(id, "")
+		return false, "只有知识库所有者或管理员可以审批"
+	}
+
+	ok, replayErr := g.replay(item)
+	if ok {
+		g.review.Finish(id, ReviewApproved, "")
+		log.Printf("review: approved id=%s title=%q by=%s", id, item.Title, sess.Email)
+		return true, ""
+	}
+
+	if isAuthError(replayErr) {
+		g.review.Finish(id, ReviewExpired, "上传者登录凭证已过期")
+		g.notifyUploaderAsync(item, fmt.Sprintf(
+			"您上传的「%s」因长时间未完成审核已过期（登录凭证失效），请重新上传。", displayTitle(item)))
+		return false, "上传者的登录凭证已过期，无法入库；已通知其重新上传"
+	}
+
+	g.review.Release(id, replayErr.Error())
+	return false, "入库失败：" + replayErr.Error() + "，可重试"
+}
+
+// RejectItem drops the held request and notifies the uploader via DingTalk.
+func (g *Gateway) RejectItem(sess *SessionClaims, id, reason string) (bool, string) {
+	item := g.review.Claim(id)
+	if item == nil {
+		return false, "条目不存在或已处理"
+	}
+	if !g.canDecide(sess, item) {
+		g.review.Release(id, "")
+		return false, "只有知识库所有者或管理员可以审批"
+	}
+
+	g.review.Finish(id, ReviewRejected, reason)
+	log.Printf("review: rejected id=%s title=%q by=%s reason=%q", id, item.Title, sess.Email, reason)
+
+	text := fmt.Sprintf("您上传的「%s」未通过知识库%s审核，未入库。", displayTitle(item), kbLabel(item))
+	if reason != "" {
+		text += "原因：" + reason
+	}
+	g.notifyUploaderAsync(item, text)
+	return true, ""
+}
+
+// replay rebuilds and sends the original request.
+func (g *Gateway) replay(item *ReviewItem) (bool, error) {
+	f, err := g.review.OpenBody(item)
+	if err != nil {
+		return false, fmt.Errorf("暂存文件已丢失: %w", err)
+	}
+	defer f.Close()
+
+	target := strings.TrimRight(g.cfg.Upstream, "/") + item.Path
+	if item.Query != "" {
+		target += "?" + item.Query
+	}
+	req, err := http.NewRequest(item.Method, target, f)
+	if err != nil {
+		return false, err
+	}
+	req.ContentLength = item.BodySize
+	if item.ContentType != "" {
+		req.Header.Set("Content-Type", item.ContentType)
+	}
+	req.Header.Set("Authorization", item.AuthHeader)
+	if item.TenantID != "" {
+		req.Header.Set("X-Tenant-ID", item.TenantID)
+	}
+
+	resp, err := upstreamClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return true, nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return false, fmt.Errorf("replay auth error: status %d", resp.StatusCode)
+	}
+	return false, fmt.Errorf("upstream status %d", resp.StatusCode)
+}
+
+func isAuthError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "replay auth error")
+}
+
+// notifyUploaderAsync maps the uploader's email back to a DingTalk unionId and
+// sends a work notification. Best effort: notification failures are logged,
+// never surfaced to the reviewer.
+func (g *Gateway) notifyUploaderAsync(item *ReviewItem, text string) {
+	if g.dt == nil || g.cfg.DingTalkAgentID == "" {
+		log.Printf("review: skip notification for %s (agent_id unset or mock mode)", item.UploaderEmail)
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		unionID := g.uploaderUnionID(item.UploaderEmail)
+		if unionID == "" {
+			log.Printf("review: no unionId bound for uploader %s, notification skipped", item.UploaderEmail)
+			return
+		}
+		if err := g.dt.NotifyUser(ctx, g.cfg.DingTalkAgentID, unionID, text); err != nil {
+			log.Printf("review: dingtalk notify failed for %s: %v", item.UploaderEmail, err)
+		}
+	}()
+}
+
+// uploaderUnionID reverses resolveEmail: synthetic addresses carry the
+// unionId inline, real addresses are looked up in the binding store.
+func (g *Gateway) uploaderUnionID(email string) string {
+	if strings.HasPrefix(email, "dt_") && strings.HasSuffix(email, "@dingtalk.local") {
+		return strings.TrimSuffix(strings.TrimPrefix(email, "dt_"), "@dingtalk.local")
+	}
+	return g.store.UnionIDByEmail(email)
+}
+
+// ---- display helpers ----
+
+// extractTitle pulls a human-readable name out of the spooled body. It reads
+// the temp spool (the item is not persisted yet).
+func extractTitle(kind, spoolPath, contentType string) string {
+	switch kind {
+	case "file":
+		return multipartFileName(spoolPath, contentType)
+	case "url":
+		return jsonField(spoolPath, "title", "file_name", "url")
+	case "manual", "manual-update", "wiki":
+		return jsonField(spoolPath, "title")
+	case "faq":
+		return "FAQ 内容"
+	}
+	return ""
+}
+
+// multipartFileName reads just the first part's headers (the frontend sends
+// the file first) to get the original filename without loading the body.
+func multipartFileName(spoolPath, contentType string) string {
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil || params["boundary"] == "" {
+		return ""
+	}
+	f, err := os.Open(spoolPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	part, err := multipart.NewReader(f, params["boundary"]).NextPart()
+	if err != nil {
+		return ""
+	}
+	if name := path.Base(part.FileName()); name != "" && name != "." {
+		return name
+	}
+	return part.FormName()
+}
+
+// jsonField decodes a small set of candidate keys from a JSON body.
+func jsonField(bodyFile string, keys ...string) string {
+	raw, err := os.ReadFile(bodyFile)
+	if err != nil {
+		return ""
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	for _, key := range keys {
+		if v, ok := payload[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}

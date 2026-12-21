@@ -73,6 +73,29 @@ type Config struct {
 	// MockUser, when set, skips DingTalk entirely and treats every login as
 	// this identity. Format: "unionId|email|name". For pipeline testing only.
 	MockUser string
+
+	// ReviewEnabled turns on the upload review interception: KB content
+	// ingestion calls (file/url/manual/faq/wiki) are held by the gateway and
+	// only forwarded to WeKnora after the KB creator approves them on
+	// /sso/review. Default true.
+	ReviewEnabled bool
+
+	// ReviewAdmins lists emails that can see and decide every pending item,
+	// used as the fallback reviewer when the KB creator cannot be resolved
+	// from the tenant member list.
+	ReviewAdmins []string
+
+	// ReviewMaxBodyMB caps how large an intercepted upload body may get
+	// before the gateway refuses to spool it. Default 200.
+	ReviewMaxBodyMB int
+
+	// ReviewRetentionDays keeps decided (approved/rejected/expired) items
+	// around for audit before the janitor purges them. Default 30.
+	ReviewRetentionDays int
+
+	// DingTalkAgentID is the micro-app AgentId used by corpconversation
+	// asyncsend_v2. Empty disables the reject/expire notifications.
+	DingTalkAgentID string
 }
 
 func loadConfig() (*Config, error) {
@@ -96,6 +119,17 @@ func loadConfig() (*Config, error) {
 		// unionId bindings of one environment can never leak into another.
 		DataDir:  env("DATA_DIR", "./data/"+envName),
 		MockUser: env("MOCK_USER", ""),
+
+		ReviewEnabled:       envBool("REVIEW_ENABLED", true),
+		ReviewMaxBodyMB:     envInt("REVIEW_MAX_BODY_MB", 200),
+		ReviewRetentionDays: envInt("REVIEW_RETENTION_DAYS", 30),
+		DingTalkAgentID:     env("DINGTALK_AGENT_ID", ""),
+	}
+
+	for _, item := range strings.Split(env("REVIEW_ADMINS", ""), ",") {
+		if item = strings.ToLower(strings.TrimSpace(item)); item != "" {
+			cfg.ReviewAdmins = append(cfg.ReviewAdmins, item)
+		}
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("ALLOWED_REDIRECT_HOSTS")); raw != "" {
@@ -154,6 +188,18 @@ func envBool(key string, fallback bool) bool {
 	}
 	parsed, err := strconv.ParseBool(raw)
 	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func envInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed <= 0 {
 		return fallback
 	}
 	return parsed

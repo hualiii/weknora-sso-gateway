@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -141,6 +142,24 @@ func (s *Store) BindIdentity(unionID, candidateEmail string) string {
 	s.identity[unionID] = candidateEmail
 	s.persistLocked()
 	return candidateEmail
+}
+
+// UnionIDByEmail reverses the binding so a notification can find the
+// DingTalk user behind a WeKnora account email. Case-insensitive on purpose:
+// WeKnora lowercases emails on issue, member lists may not.
+func (s *Store) UnionIDByEmail(email string) string {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for union, bound := range s.identity {
+		if strings.ToLower(bound) == email {
+			return union
+		}
+	}
+	return ""
 }
 
 func (s *Store) persistLocked() {

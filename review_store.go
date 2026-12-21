@@ -1,0 +1,401 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+)
+
+// ReviewStatus is the lifecycle of a held upload:
+//
+//	pending ──approve──▶ approved          (spool deleted after successful replay)
+//	   │ ──reject───▶ rejected           (spool deleted immediately)
+//	   └─replay 401─▶ expired            (uploader's WeKnora token died before
+//	                                       the decision; spool deleted, uploader
+//	                                       asked to upload again)
+//
+// A replay that fails for other reasons (upstream 5xx, network) flips the item
+// back to pending with LastError set, so the reviewer can simply retry.
+type ReviewStatus string
+
+const (
+	ReviewPending  ReviewStatus = "pending"
+	ReviewApproved ReviewStatus = "approved"
+	ReviewRejected ReviewStatus = "rejected"
+	ReviewExpired  ReviewStatus = "expired"
+)
+
+// ReviewItem is one held ingestion request.
+type ReviewItem struct {
+	ID string `json:"id"`
+
+	// KB context, for display and for permission checks.
+	KBID   string `json:"kb_id"`
+	KBName string `json:"kb_name"`
+	KBType string `json:"kb_type"`
+
+	// Everything needed to replay the request byte-for-byte against the
+	// upstream. The captured Bearer is the uploader's own WeKnora JWT, so the
+	// replayed upload lands under the same identity and tenant as the
+	// original attempt would have.
+	Method      string `json:"method"`
+	Path        string `json:"path"`
+	Query       string `json:"query,omitempty"`
+	ContentType string `json:"content_type"`
+	AuthHeader  string `json:"auth_header"`
+	TenantID    string `json:"tenant_id,omitempty"`
+	BodyFile    string `json:"body_file"`
+	BodySize    int64  `json:"body_size"`
+
+	// Display fields for the review page.
+	Title string `json:"title"`
+
+	// ContentHash identifies the payload (file bytes for uploads, raw body
+	// for JSON ingestion). It powers the duplicate-submission guard: one
+	// pending copy per KB, re-submits mirror the original instead of
+	// queueing again.
+	ContentHash string `json:"content_hash,omitempty"`
+
+	UploaderID    string `json:"uploader_id"`
+	UploaderEmail string `json:"uploader_email"`
+	UploaderName  string `json:"uploader_name"`
+
+	// Reviewer is the KB creator resolved from the tenant member list;
+	// empty means "nobody matched" and only REVIEW_ADMINS may decide.
+	ReviewerEmail string `json:"reviewer_email,omitempty"`
+	ReviewerName  string `json:"reviewer_name,omitempty"`
+
+	Status    ReviewStatus `json:"status"`
+	LastError string       `json:"last_error,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
+	DecidedAt time.Time `json:"decided_at,omitempty"`
+
+	// processing is an in-memory latch against double approve/reject while a
+	// replay is in flight. Never persisted: a crash mid-replay leaves the
+	// item pending on disk and the reviewer can retry.
+	processing bool `json:"-"`
+}
+
+// ReviewStore persists held uploads under <dataDir>/review. One JSON file per
+// item (crash-safe atomic writes) plus one spool file with the raw request
+// body. The in-memory map is rebuilt at startup so pending items survive
+// gateway restarts.
+type ReviewStore struct {
+	mu        sync.Mutex
+	dir       string
+	itemsDir  string
+	filesDir  string
+	items     map[string]*ReviewItem
+	maxBody   int64
+	retention time.Duration
+}
+
+func NewReviewStore(dataDir string, maxBodyMB, retentionDays int) (*ReviewStore, error) {
+	dir := filepath.Join(dataDir, "review")
+	s := &ReviewStore{
+		dir:       dir,
+		itemsDir:  filepath.Join(dir, "items"),
+		filesDir:  filepath.Join(dir, "files"),
+		items:     map[string]*ReviewItem{},
+		maxBody:   int64(maxBodyMB) << 20,
+		retention: time.Duration(retentionDays) * 24 * time.Hour,
+	}
+	for _, d := range []string{dir, s.itemsDir, s.filesDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	go s.janitor()
+	return s, nil
+}
+
+func (s *ReviewStore) load() error {
+	entries, err := os.ReadDir(s.itemsDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(s.itemsDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var item ReviewItem
+		if err := json.Unmarshal(raw, &item); err != nil {
+			log.Printf("review store: skipping corrupt item %s: %v", e.Name(), err)
+			continue
+		}
+		s.items[item.ID] = &item
+	}
+	return nil
+}
+
+// Create assigns an ID and persists the item. The caller has already spooled
+// the body to BodyFile.
+func (s *ReviewStore) Create(item *ReviewItem) error {
+	id, err := randomToken()
+	if err != nil {
+		return err
+	}
+	item.ID = id
+	item.CreatedAt = time.Now()
+	item.Status = ReviewPending
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.persistLocked(item); err != nil {
+		return err
+	}
+	s.items[item.ID] = item
+	return nil
+}
+
+func (s *ReviewStore) persistLocked(item *ReviewItem) error {
+	raw, err := json.MarshalIndent(item, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(s.itemsDir, item.ID+".json.tmp")
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(s.itemsDir, item.ID+".json"))
+}
+
+// List returns items newest first. An empty status filter returns everything.
+func (s *ReviewStore) List(status ReviewStatus) []*ReviewItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*ReviewItem, 0, len(s.items))
+	for _, item := range s.items {
+		if status == "" || item.Status == status {
+			out = append(out, item)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out
+}
+
+func (s *ReviewStore) Get(id string) *ReviewItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.items[id]
+}
+
+// FindPendingDuplicate returns the pending item with the same content in the
+// same KB, if any. Decided items never block: approved content is deduplicated
+// by WeKnora itself, rejected content may legitimately be re-submitted.
+func (s *ReviewStore) FindPendingDuplicate(kbID, contentHash string) *ReviewItem {
+	if kbID == "" || contentHash == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, item := range s.items {
+		if item.Status == ReviewPending && item.KBID == kbID && item.ContentHash == contentHash {
+			return item
+		}
+	}
+	return nil
+}
+
+// Claim hands out a pending item for processing and latches it so a second
+// concurrent decision is rejected. The caller must Finish or Release.
+func (s *ReviewStore) Claim(id string) *ReviewItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item := s.items[id]
+	if item == nil || item.Status != ReviewPending || item.processing {
+		return nil
+	}
+	item.processing = true
+	return item
+}
+
+// Finish records a terminal decision and drops the spool.
+func (s *ReviewStore) Finish(id string, status ReviewStatus, lastErr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item := s.items[id]
+	if item == nil {
+		return
+	}
+	item.Status = status
+	item.LastError = lastErr
+	item.DecidedAt = time.Now()
+	item.processing = false
+	_ = s.persistLocked(item)
+	s.removeBodyLocked(item)
+}
+
+// Release returns a claimed item to pending after a retryable replay failure,
+// keeping the spool so the reviewer can try again.
+func (s *ReviewStore) Release(id string, lastErr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item := s.items[id]
+	if item == nil {
+		return
+	}
+	item.processing = false
+	item.LastError = lastErr
+	_ = s.persistLocked(item)
+}
+
+// OpenBody reopens the spooled request body for reading.
+func (s *ReviewStore) OpenBody(item *ReviewItem) (*os.File, error) {
+	return os.Open(item.BodyFile)
+}
+
+func (s *ReviewStore) removeBodyLocked(item *ReviewItem) {
+	if item.BodyFile == "" {
+		return
+	}
+	if err := os.Remove(item.BodyFile); err != nil && !os.IsNotExist(err) {
+		log.Printf("review store: cannot remove spool %s: %v", item.BodyFile, err)
+	}
+}
+
+// purge deletes a pending item entirely (used when the body was never kept,
+// e.g. oversize). Decided items are retained until the janitor's retention
+// window passes.
+func (s *ReviewStore) Purge(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item := s.items[id]
+	if item == nil {
+		return
+	}
+	s.removeBodyLocked(item)
+	delete(s.items, id)
+	_ = os.Remove(filepath.Join(s.itemsDir, id+".json"))
+}
+
+func (s *ReviewStore) janitor() {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for range ticker.C {
+		cutoff := time.Now().Add(-s.retention)
+		s.mu.Lock()
+		var stale []string
+		for id, item := range s.items {
+			if item.Status == ReviewPending || item.processing {
+				continue
+			}
+			if item.DecidedAt.Before(cutoff) {
+				stale = append(stale, id)
+			}
+		}
+		for _, id := range stale {
+			item := s.items[id]
+			s.removeBodyLocked(item)
+			delete(s.items, id)
+			_ = os.Remove(filepath.Join(s.itemsDir, id+".json"))
+		}
+		s.mu.Unlock()
+		if len(stale) > 0 {
+			log.Printf("review store: purged %d decided items", len(stale))
+		}
+	}
+}
+
+// spoolBody streams r.Body into a new spool temp file, enforcing the size
+// cap. It returns the finalize function (rename to the final spool path),
+// a restore function that hands the spooled bytes back as r.Body for
+// pass-through, and the temp path (so callers can inspect the bytes while
+// deciding).
+func (s *ReviewStore) spoolBody(r *http.Request) (finalize func() (string, int64, error), restore func(), spoolPath string, overLimit bool, err error) {
+	tmp, err := os.CreateTemp(s.filesDir, ".spool-*")
+	if err != nil {
+		return nil, nil, "", false, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = tmp.Close(); _ = os.Remove(tmpPath) }
+
+	n, err := io.Copy(tmp, io.LimitReader(r.Body, s.maxBody+1))
+	if err != nil {
+		cleanup()
+		return nil, nil, "", false, err
+	}
+	if n > s.maxBody {
+		cleanup()
+		return nil, nil, "", true, nil
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, nil, "", false, err
+	}
+
+	finalize = func() (string, int64, error) {
+		id, err := randomToken()
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return "", 0, err
+		}
+		final := filepath.Join(s.filesDir, id)
+		if err := os.Rename(tmpPath, final); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", 0, err
+		}
+		return final, n, nil
+	}
+	restore = func() {
+		f, ferr := os.Open(tmpPath)
+		if ferr != nil {
+			r.Body = http.NoBody
+			return
+		}
+		// The reverse proxy closes the body after the round trip; make that
+		// Close remove the spool so pass-through requests leave no litter.
+		r.Body = newSelfDeletingBody(f, tmpPath)
+	}
+	return finalize, restore, tmpPath, false, nil
+}
+
+func (s *ReviewStore) bodyPath(id string) string {
+	return filepath.Join(s.filesDir, id)
+}
+
+func (s *ReviewStore) String() string {
+	return fmt.Sprintf("review_store(dir=%s items=%d)", s.dir, len(s.items))
+}
+
+// newSelfDeletingBody wraps a spool file so that closing it (which
+// httputil.ReverseProxy does after the round trip) removes the file. This is
+// what lets a pass-through request leave no spool litter behind.
+func newSelfDeletingBody(f *os.File, path string) io.ReadCloser {
+	return &selfDeletingBody{f: f, path: path}
+}
+
+type selfDeletingBody struct {
+	f    *os.File
+	path string
+	done bool
+}
+
+func (b *selfDeletingBody) Read(p []byte) (int, error) { return b.f.Read(p) }
+
+func (b *selfDeletingBody) Close() error {
+	if b.done {
+		return b.f.Close()
+	}
+	b.done = true
+	err := b.f.Close()
+	if rmErr := os.Remove(b.path); rmErr != nil && !os.IsNotExist(rmErr) && err == nil {
+		err = rmErr
+	}
+	return err
+}

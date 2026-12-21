@@ -26,6 +26,13 @@ func main() {
 	}
 
 	gw := NewGateway(cfg, store, signer)
+	if cfg.ReviewEnabled {
+		reviews, err := NewReviewStore(cfg.DataDir, cfg.ReviewMaxBodyMB, cfg.ReviewRetentionDays)
+		if err != nil {
+			log.Fatalf("review store: %v", err)
+		}
+		gw.review = reviews
+	}
 
 	log.Printf("env           %s", cfg.Env)
 	log.Printf("listen        %s", cfg.ListenAddr)
@@ -38,6 +45,9 @@ func main() {
 	log.Printf("email key     %s", cfg.EmailStrategy)
 	log.Printf("hide form     %v", cfg.HidePasswordForm)
 	log.Printf("login guard   %v", len(cfg.LocalLoginAllowlist) > 0)
+	log.Printf("upload review %v (admins=%d max_body=%dMB retention=%dd agent_notify=%v)",
+		cfg.ReviewEnabled, len(cfg.ReviewAdmins), cfg.ReviewMaxBodyMB, cfg.ReviewRetentionDays,
+		cfg.DingTalkAgentID != "")
 	if cfg.MockUser != "" {
 		log.Printf("MOCK MODE     every login resolves to %s", cfg.MockUser)
 	}

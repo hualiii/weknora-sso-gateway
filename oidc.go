@@ -17,6 +17,10 @@ type Gateway struct {
 	store  *Store
 	signer *Signer
 	dt     *DingTalk
+
+	// review holds KB ingestion requests until the KB creator approves them.
+	// Assigned in main.go; nil in tests that don't exercise review.
+	review *ReviewStore
 }
 
 func NewGateway(cfg *Config, store *Store, signer *Signer) *Gateway {
@@ -42,6 +46,16 @@ func (g *Gateway) routes() http.Handler {
 	mux.HandleFunc("/sso/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
+
+	// Reviewer console. The page itself is public so a reviewer without a
+	// gateway cookie can still load it; every API below requires a session —
+	// either the cookie issued at /sso/callback, or a WeKnora Bearer token
+	// that gets verified upstream and exchanged for a cookie on the spot.
+	mux.HandleFunc("GET /sso/review", g.handleReviewPage)
+	mux.HandleFunc("GET /sso/review/api/items", g.withSession(g.handleReviewItems))
+	mux.HandleFunc("GET /sso/review/api/items/{id}/file", g.withSession(g.handleReviewItemAction))
+	mux.HandleFunc("POST /sso/review/api/items/{id}/approve", g.withSession(g.handleReviewItemAction))
+	mux.HandleFunc("POST /sso/review/api/items/{id}/reject", g.withSession(g.handleReviewItemAction))
 
 	mux.HandleFunc("/", g.handleProxy)
 	return withLogging(mux)
@@ -191,6 +205,17 @@ func (g *Gateway) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Printf("login ok unionId=%s userId=%s email=%s", profile.UnionID, profile.UserID, email)
+
+	// Issue the gateway session alongside the OIDC code: the review console
+	// at /sso/review needs to know who the browser is, independent of the
+	// WeKnora JWT the SPA stores.
+	if err := g.setSessionCookie(w, SessionClaims{
+		UnionID: profile.UnionID,
+		Email:   email,
+		Name:    name,
+	}); err != nil {
+		log.Printf("failed to issue session cookie: %v", err)
+	}
 
 	target, err := url.Parse(state.RedirectURI)
 	if err != nil {
