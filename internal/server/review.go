@@ -204,6 +204,21 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 		ReviewerEmails: reviewerEmails,
 		ReviewerNames:  reviewerNames,
 	}
+
+	// Folder uploads arrive as a burst of file POSTs; link this one to the
+	// batch rooted at the first held file so one decision covers the whole
+	// folder instead of one approval card per file.
+	if match.Kind == "file" {
+		if parent := g.review.FindJoinableBatch(uploader.ID, kbID, r.Method, r.URL.Path, batchWindow); parent != nil {
+			batchID := parent.BatchID
+			if batchID == "" {
+				batchID = parent.ID
+				g.review.SetBatchID(parent.ID, batchID)
+			}
+			item.BatchID = batchID
+		}
+	}
+
 	if err := g.review.Create(item); err != nil {
 		_ = os.Remove(bodyFile)
 		log.Printf("review: persist failed for %s: %v", r.URL.Path, err)
@@ -213,13 +228,13 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 
-	log.Printf("review: held %s %s kb=%s uploader=%s reviewers=%v size=%d id=%s",
-		r.Method, r.URL.Path, kbID, uploader.Email, reviewerEmails, bodySize, item.ID)
+	log.Printf("review: held %s %s kb=%s uploader=%s reviewers=%v size=%d id=%s batch=%s",
+		r.Method, r.URL.Path, kbID, uploader.Email, reviewerEmails, bodySize, item.ID, item.BatchID)
 
 	// Push the approval card to the reviewer and (optionally) a group mirror.
-	// Both are best-effort and never block or fail the hold itself.
-	g.notifyReviewerCard(item)
-	g.broadcastHold(item)
+	// Both are best-effort and never block or fail the hold itself. Batched
+	// folder uploads send ONE aggregated card instead of one per file.
+	g.notifyHold(item)
 
 	reviewer := reviewerLabel(item)
 	writeHoldResponse(w, holdResponse{
@@ -228,6 +243,42 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 		Message: fmt.Sprintf("已提交审批：《%s》 待知识库%s空间所有者%s审核，通过后自动入库", title, kbLabel(item), reviewer),
 	})
 	return true
+}
+
+// batchWindow is how long after a held file upload a sibling file from the
+// same uploader and KB counts as part of the same folder upload. The SPA
+// fires folder files in a near-simultaneous burst (26 files in half a
+// second in the wild), so a few seconds is generous. Vars so tests can
+// shrink them.
+var (
+	batchWindow   = 3 * time.Second
+	holdCardDelay = 4 * time.Second // root's card waits for the window to close
+)
+
+// notifyHold pushes the reviewer card and the optional group mirror for a
+// held item. Standalone holds push immediately. Batch roots (folder uploads)
+// wait one window so their siblings land first, then a single aggregated
+// card goes out — one folder, one approval card. Siblings push nothing:
+// the root's card covers them.
+func (g *Gateway) notifyHold(item *reviewstore.ReviewItem) {
+	if item.BatchID == "" {
+		g.notifyReviewerCard(item, nil)
+		g.broadcastHold(item, nil)
+		return
+	}
+	if item.ID != item.BatchID {
+		return
+	}
+	go func() {
+		time.Sleep(holdCardDelay)
+		root := g.review.Get(item.ID)
+		if root == nil || root.Status != reviewstore.ReviewPending {
+			return // decided (or purged) before the card fired
+		}
+		members := g.review.BatchMembers(root.BatchID)
+		g.notifyReviewerCard(root, members)
+		g.broadcastHold(root, members)
+	}()
 }
 
 // holdResponse is the body for a held ingestion. It is deliberately shaped
@@ -800,24 +851,23 @@ func (g *Gateway) replayWithCredentials(item *reviewstore.ReviewItem, cred decis
 	return ok, replayErr
 }
 
-// decideApprove is the shared decision core: web dialog and the DingTalk
-// one-tap page both land here. The Claim latch keeps the two channels
-// race-free — whichever acts first wins, the other sees the final state.
-//
-// Ingestion walks the credential chain (uploader, then approver): a 401
-// (dead token that cannot be refreshed) advances to the next identity, and
-// so does a 403 — the approver owns the space even when the uploader has
-// since lost access. Any other upstream error stops the walk: it is not
-// credential-shaped and a plain retry may fix it.
-func (g *Gateway) decideApprove(id, actor string) (bool, string) {
-	item := g.review.Claim(id)
-	if item == nil {
-		return false, "条目不存在或已处理"
+// ingestOne runs the credential chain for one claimed batch member and
+// settles its state: approved, expired (chain exhausted on 401), or released
+// back to pending (403 permission / retryable failure). seedAuth, when
+// non-empty, is tried first — a sibling file just ingested fine with those
+// credentials, so the rest of the batch skips the stale-token 401 round
+// trip. Returns ("", "") on success, otherwise (kind, cause) where kind is
+// "auth" | "perm" | "other". No notifications here: the caller aggregates
+// one receipt for the whole batch.
+func (g *Gateway) ingestOne(item *reviewstore.ReviewItem, actor, seedAuth string) (string, string) {
+	chain := g.credentialChain(item, actorEmail(actor))
+	if seedAuth != "" {
+		chain = append([]decisionCredential{{auth: seedAuth}}, chain...)
 	}
 
 	var ok bool
 	var replayErr error
-	for _, cred := range g.credentialChain(item, actorEmail(actor)) {
+	for _, cred := range chain {
 		ok, replayErr = g.replayWithCredentials(item, cred)
 		if ok || (!isAuthError(replayErr) && !isPermissionError(replayErr)) {
 			break
@@ -829,64 +879,149 @@ func (g *Gateway) decideApprove(id, actor string) (bool, string) {
 	// header and retry with the current credentials before concluding.
 	if !ok && isPermissionError(replayErr) && item.TenantID != "" {
 		item.TenantID = ""
-		g.review.SetTenantID(id, "")
-		log.Printf("review: retrying %s without X-Tenant-ID (upstream 403)", id)
+		g.review.SetTenantID(item.ID, "")
+		log.Printf("review: retrying %s without X-Tenant-ID (upstream 403)", item.ID)
 		ok, replayErr = g.replay(item)
 	}
 
 	if ok {
 		item.DecidedBy = actor
-		g.review.Finish(id, reviewstore.ReviewApproved, "")
-		log.Printf("review: approved id=%s title=%q by=%s", id, item.Title, actor)
-		g.notifyResultAsync(item, true, "")
-		return true, ""
+		g.review.Finish(item.ID, reviewstore.ReviewApproved, "")
+		log.Printf("review: approved id=%s title=%q by=%s", item.ID, item.Title, actor)
+		return "", ""
 	}
 
-	if isAuthError(replayErr) {
+	switch {
+	case isAuthError(replayErr):
 		item.DecidedBy = actor
-		g.review.Finish(id, reviewstore.ReviewExpired, "可用登录凭证均已失效")
-		expired := fmt.Sprintf(
-			"### ⚠️ 审批超时\n\n**%s** 未完成入库：上传者与审批人的登录凭证均已失效且无法续期\n\n"+
-				"**知识库**：%s\n\n---\n\n<font color=#999999>请重新登录 WeKnora 后重新上传，或联系管理员</font>",
-			displayTitle(item), kbLabel(item))
-		g.notifyUploaderAsync(item, "审批超时提醒", expired)
-		return false, "上传者与审批人的登录凭证均已失效且无法续期，无法入库；请重新登录后重新上传"
+		g.review.Finish(item.ID, reviewstore.ReviewExpired, "可用登录凭证均已失效")
+		return "auth", "上传者与审批人的登录凭证均已失效且无法续期"
+	case isPermissionError(replayErr):
+		g.review.Release(item.ID, "无目标空间写入权限（上游 403）")
+		log.Printf("review: permission denied on replay of %s (uploader=%s kb=%s)", item.ID, item.UploaderEmail, item.KBID)
+		return "perm", "可用身份均无该知识库所在空间的写入权限（上传者可能已被移出空间或共享被收回）"
+	default:
+		if replayErr == nil {
+			replayErr = fmt.Errorf("无可用凭证执行入库")
+		}
+		g.review.Release(item.ID, replayErr.Error())
+		return "other", replayErr.Error()
 	}
-
-	// Permission denial: no identity on the chain may write into the target
-	// workspace (uploader removed from the space / share revoked, KB
-	// unshared). Credentials are fine — refreshing cannot help, and telling
-	// anyone "凭证已过期" would be wrong. Release the item back to pending
-	// so it can be approved once access is restored, and say what happened.
-	if isPermissionError(replayErr) {
-		g.review.Release(id, "无目标空间写入权限（上游 403）")
-		log.Printf("review: permission denied on replay of %s (uploader=%s kb=%s)", id, item.UploaderEmail, item.KBID)
-		return false, "入库失败：可用身份均无该知识库所在空间的写入权限（上传者可能已被移出空间或共享被收回），无法入库；权限恢复后可重试"
-	}
-
-	if replayErr == nil {
-		replayErr = fmt.Errorf("无可用凭证执行入库")
-	}
-	g.review.Release(id, replayErr.Error())
-	return false, "入库失败：" + replayErr.Error() + "，可重试"
 }
 
-// decideReject is the shared rejection core (see decideApprove).
-func (g *Gateway) decideReject(id, reason, actor string) (bool, string) {
-	item := g.review.Claim(id)
-	if item == nil {
+// batchNote renders " 等 N 个文件" for multi-file batches.
+func batchNote(n int) string {
+	if n > 1 {
+		return fmt.Sprintf(" 等 %d 个文件", n)
+	}
+	return ""
+}
+
+// decideApprove is the shared decision core: web dialog and the DingTalk
+// one-tap page both land here. The Claim latch keeps the two channels
+// race-free — whichever acts first wins, the other sees the final state.
+//
+// Folder uploads are linked via BatchID; the first decision claims every
+// pending member and ingests them in order, so one tap covers the whole
+// folder and the uploader gets one receipt instead of one per file.
+func (g *Gateway) decideApprove(id, actor string) (bool, string) {
+	first := g.review.Claim(id)
+	if first == nil {
 		return false, "条目不存在或已处理"
 	}
 
-	item.DecidedBy = actor
-	g.review.Finish(id, reviewstore.ReviewRejected, reason)
-	log.Printf("review: rejected id=%s title=%q by=%s reason=%q", id, item.Title, actor, reason)
-
-	text := fmt.Sprintf("您上传的「%s」未通过知识库%s审核，未入库。", displayTitle(item), kbLabel(item))
-	if reason != "" {
-		text += "原因：" + reason
+	batch := []*reviewstore.ReviewItem{first}
+	if first.BatchID != "" {
+		for _, m := range g.review.BatchMembers(first.BatchID) {
+			if m.ID == first.ID {
+				continue
+			}
+			if c := g.review.Claim(m.ID); c != nil {
+				batch = append(batch, c)
+			}
+		}
 	}
-	g.notifyResultAsync(item, false, reason)
+
+	var lastGood string
+	okCount := 0
+	var failedKind, failedMsg, failedTitle string
+	for _, m := range batch {
+		kind, msg := g.ingestOne(m, actor, lastGood)
+		if kind == "" {
+			lastGood = m.AuthHeader
+			okCount++
+			continue
+		}
+		if failedKind == "" {
+			failedKind, failedMsg, failedTitle = kind, msg, displayTitle(m)
+		}
+	}
+
+	total := len(batch)
+	switch {
+	case okCount == total:
+		if total > 1 {
+			g.notifyUploaderAsync(first, "审批通过", fmt.Sprintf(
+				"### ✅ 审批通过\n\n**%s**%s 已通过审批，全部入库\n\n**知识库**：%s\n\n---\n\n<font color=#999999>可到 WeKnora 知识库中查看</font>",
+				displayTitle(first), batchNote(total), kbLabel(first)))
+			return true, fmt.Sprintf("已入库（同批 %d 个文件一并入库）", total)
+		}
+		g.notifyResultAsync(first, true, "")
+		return true, ""
+
+	case okCount > 0:
+		g.notifyUploaderAsync(first, "入库结果", fmt.Sprintf(
+			"### ⚠️ 部分入库失败\n\n**%s**%s 共 %d 个，%d 个已入库、%d 个失败\n\n**失败原因**：%s\n\n---\n\n<font color=#999999>失败文件保留在审批队列，可稍后重试</font>",
+			displayTitle(first), batchNote(total), total, okCount, total-okCount, failedMsg))
+		return false, fmt.Sprintf("同批 %d 个文件：%d 个入库成功，%d 个失败（%s），失败项已保留可重试",
+			total, okCount, total-okCount, failedMsg)
+
+	case failedKind == "auth":
+		g.notifyUploaderAsync(first, "审批超时提醒", fmt.Sprintf(
+			"### ⚠️ 审批超时\n\n**%s**%s 未完成入库：上传者与审批人的登录凭证均已失效且无法续期\n\n"+
+				"**知识库**：%s\n\n---\n\n<font color=#999999>请重新登录 WeKnora 后重新上传，或联系管理员</font>",
+			displayTitle(first), batchNote(total), kbLabel(first)))
+		return false, "上传者与审批人的登录凭证均已失效且无法续期，无法入库；请重新登录后重新上传"
+
+	case failedKind == "perm":
+		return false, "入库失败：" + failedMsg + "；权限恢复后可重试"
+
+	default:
+		return false, "入库失败：" + failedTitle + "：" + failedMsg + "，可重试"
+	}
+}
+
+// decideReject is the shared rejection core (see decideApprove). A batch
+// decision rejects every member with the same reason and sends one receipt.
+func (g *Gateway) decideReject(id, reason, actor string) (bool, string) {
+	first := g.review.Claim(id)
+	if first == nil {
+		return false, "条目不存在或已处理"
+	}
+
+	batch := []*reviewstore.ReviewItem{first}
+	if first.BatchID != "" {
+		for _, m := range g.review.BatchMembers(first.BatchID) {
+			if m.ID == first.ID {
+				continue
+			}
+			if c := g.review.Claim(m.ID); c != nil {
+				batch = append(batch, c)
+			}
+		}
+	}
+
+	for _, m := range batch {
+		m.DecidedBy = actor
+		g.review.Finish(m.ID, reviewstore.ReviewRejected, reason)
+	}
+	log.Printf("review: rejected id=%s title=%q by=%s reason=%q (batch=%d)", id, first.Title, actor, reason, len(batch))
+
+	head := displayTitle(first) + batchNote(len(batch))
+	text := fmt.Sprintf(
+		"### ❌ 审批未通过\n\n**%s** 未通过审核，文档未入库\n\n**知识库**：%s\n\n**原因**：%s\n\n---\n\n<font color=#999999>可修改后重新提交</font>",
+		head, kbLabel(first), firstNonEmpty(reason, "未填写"))
+	g.notifyUploaderAsync(first, "审批未通过", text)
 	return true, ""
 }
 
@@ -1016,11 +1151,34 @@ func (g *Gateway) pushDingTalk(unionID, title, markdown string, buttons [][2]str
 
 // notifyReviewerCard pushes the approval message to every space owner: the
 // submission details plus one-tap 通过/拒绝 buttons linking to a signed
-// approval page personalized with the recipient's email. Best effort, fire
-// and forget.
-func (g *Gateway) notifyReviewerCard(item *reviewstore.ReviewItem) {
+// approval page personalized with the recipient's email. members carries the
+// batch siblings for folder uploads (nil or single-element for standalone
+// holds); the card then headlines the file count so one folder reads as one
+// approval. Best effort, fire and forget.
+func (g *Gateway) notifyReviewerCard(item *reviewstore.ReviewItem, members []*reviewstore.ReviewItem) {
 	if g.dt == nil || g.cfg.DingTalkAgentID == "" || len(item.ReviewerEmails) == 0 {
 		return
+	}
+	head := displayTitle(item)
+	size := item.BodySize
+	fileBlock := ""
+	if len(members) > 1 {
+		head = fmt.Sprintf("文件夹上传 · %s 等 %d 个文件", displayTitle(item), len(members))
+		size = 0
+		for _, m := range members {
+			size += m.BodySize
+		}
+		// Cap the listing; the full inventory lives in the web console.
+		const maxList = 8
+		var b strings.Builder
+		for i, m := range members {
+			if i == maxList {
+				b.WriteString(fmt.Sprintf("\n\n- ……共 %d 个文件", len(members)))
+				break
+			}
+			b.WriteString(fmt.Sprintf("\n\n- %s（%s）", displayTitle(m), humanSize(m.BodySize)))
+		}
+		fileBlock = "**文件清单**：" + b.String()
 	}
 	go func() {
 		for _, ownerEmail := range item.ReviewerEmails {
@@ -1032,20 +1190,20 @@ func (g *Gateway) notifyReviewerCard(item *reviewstore.ReviewItem) {
 			title := "文档审批提醒"
 			markdown := fmt.Sprintf(
 				"### 📋 %s\n\n**%s** 已提交审批，等待您处理\n\n"+
-					"**知识库**：%s\n\n**上传人**：%s\n\n**大小**：%s\n\n**时间**：%s\n\n"+
+					"**知识库**：%s\n\n**上传人**：%s\n\n**大小**：%s\n\n%s\n\n**时间**：%s\n\n"+
 					"---\n\n"+
 					"**[%s](%s)**\n\n"+
 					"**[%s](%s)**\n\n"+
 					"**[%s](%s)**\n\n"+
 					"<font color=#999999>也可到 WeKnora 网页端处理</font>",
-				title, displayTitle(item), kbLabel(item),
-				item.UploaderName, humanSize(item.BodySize),
+				title, head, kbLabel(item),
+				item.UploaderName, humanSize(size), fileBlock,
 				item.CreatedAt.Format("2006-01-02 15:04"),
 				"查看审批文件", g.approveURL(item, "view", ownerEmail),
 				"通过并入库", g.approveURL(item, "approve", ownerEmail),
 				"拒绝", g.approveURL(item, "reject", ownerEmail))
 			fallback := fmt.Sprintf("您有一条文档审批待处理：%s（知识库%s，上传人 %s）。",
-				item.Title, kbLabel(item), item.UploaderName)
+				head, kbLabel(item), item.UploaderName)
 			buttons := [][2]string{
 				{"通过并入库", g.approveURL(item, "approve", ownerEmail)},
 				{"拒绝", g.approveURL(item, "reject", ownerEmail)},
@@ -1060,18 +1218,31 @@ func (g *Gateway) notifyReviewerCard(item *reviewstore.ReviewItem) {
 }
 
 // broadcastHold mirrors the pending submission into a group robot webhook
-// (read-only visibility). Fire and forget.
-func (g *Gateway) broadcastHold(item *reviewstore.ReviewItem) {
+// (read-only visibility). members carries the batch for folder uploads
+// (nil for standalone holds). Fire and forget.
+func (g *Gateway) broadcastHold(item *reviewstore.ReviewItem, members []*reviewstore.ReviewItem) {
 	if g.cfg.ReviewBotWebhook == "" {
 		return
 	}
+	fileLine := fmt.Sprintf("- **文档**：%s", item.Title)
+	if len(members) > 1 {
+		fileLine = fmt.Sprintf("- **文档**：文件夹上传，%s 等 %d 个文件", item.Title, len(members))
+	}
 	lines := []string{
-		fmt.Sprintf("- **文档**：%s", item.Title),
+		fileLine,
 		fmt.Sprintf("- **知识库**：%s", item.KBName),
 		fmt.Sprintf("- **上传人**：%s", item.UploaderName),
 		fmt.Sprintf("- **大小**：%s", humanSize(item.BodySize)),
 		fmt.Sprintf("- **时间**：%s", item.CreatedAt.Format("2006-01-02 15:04")),
 		fmt.Sprintf("- **审核人**：%s", reviewerLabel(item)),
+	}
+	const maxList = 8
+	for i, m := range members {
+		if i == maxList {
+			lines = append(lines, fmt.Sprintf("- ……共 %d 个文件", len(members)))
+			break
+		}
+		lines = append(lines, fmt.Sprintf("  - %s", m.Title))
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

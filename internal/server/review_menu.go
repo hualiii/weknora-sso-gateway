@@ -365,6 +365,14 @@ const reviewMenuJS = `<script id="gw-review-js">
     list.innerHTML = items.map(function (it) {
       var dl = it.body_size > 0 && it.status === 'pending'
         ? ' · <a class="gw-dl" href="/sso/review/api/items/' + esc(it.id) + '/file" target="_blank">查看原文件</a>' : '';
+      /* Folder uploads arrive as one batch; the root row carries the file
+         inventory so the reviewer sees the folder, not one lonely file. */
+      var files = '';
+      if (!mineView && it.batch_count > 1) {
+        var names = (it.batch_titles || []).slice(0, 8).map(esc).join('、');
+        var more = (it.batch_titles || []).length > 8 ? ' 等' : '';
+        files = '<div class="gw-meta">📁 文件夹上传 · 共 ' + it.batch_count + ' 个文件（一次审批整批处理）：' + names + more + '</div>';
+      }
       var actions = '';
       if (!mineView && it.status === 'pending') {
         actions = '<div class="gw-actions">'
@@ -373,8 +381,10 @@ const reviewMenuJS = `<script id="gw-review-js">
       }
       return '<div class="gw-card">'
         + '<div class="gw-top"><span class="gw-title">' + esc(it.title || '(未命名)') + '</span>'
+        + (!mineView && it.batch_count > 1 ? '<span class="gw-badge pending">📁 等 ' + it.batch_count + ' 个文件</span>' : '')
         + '<span class="gw-badge ' + esc(it.status) + '">' + (STATUS_LABEL[it.status] || esc(it.status)) + '</span>'
         + '<span class="gw-meta">' + esc(it.kb_name || it.kb_id) + ' · ' + fmtSize(it.body_size) + dl + '</span></div>'
+        + files
         + '<div class="gw-meta">上传者：' + esc(it.uploader_name || it.uploader_email)
         + ' · ' + esc(fmtTime(it.created_at))
         + (it.status !== 'pending' ? ' · 决定来源：' + (String(it.decided_by || '').indexOf('dingtalk') === 0 ? '钉钉' : '网页') : '')

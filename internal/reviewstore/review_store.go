@@ -66,6 +66,18 @@ type ReviewItem struct {
 	// queueing again.
 	ContentHash string `json:"content_hash,omitempty"`
 
+	// BatchID groups a folder upload into one approval. The first held file
+	// of a burst becomes the root (BatchID == ID); later files within the
+	// batch window join the same batch. One decision on any member applies
+	// to the whole batch; empty means a standalone submission.
+	BatchID string `json:"batch_id,omitempty"`
+
+	// BatchCount mirrors the current batch size for the review UI. They are
+	// refreshed whenever the item list is served, so the persisted values
+	// are only a cache.
+	BatchCount  int      `json:"batch_count,omitempty"`
+	BatchTitles []string `json:"batch_titles,omitempty"`
+
 	UploaderID    string `json:"uploader_id"`
 	UploaderEmail string `json:"uploader_email"`
 	UploaderName  string `json:"uploader_name"`
@@ -328,6 +340,61 @@ func (s *ReviewStore) SetTenantID(id, tenantID string) {
 	}
 	item.TenantID = tenantID
 	_ = s.persistLocked(item)
+}
+
+// SetBatchID assigns a held item to an upload batch (folder upload). Empty
+// batchID marks a standalone submission.
+func (s *ReviewStore) SetBatchID(id, batchID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item := s.items[id]
+	if item == nil {
+		return
+	}
+	item.BatchID = batchID
+	_ = s.persistLocked(item)
+}
+
+// FindJoinableBatch returns the oldest pending item the given upload can
+// join: same uploader, same KB, same endpoint, held within the batch window
+// — the shape of a folder upload firing its files in a quick burst. nil when
+// no such item exists (standalone upload).
+func (s *ReviewStore) FindJoinableBatch(uploaderID, kbID, method, path string, window time.Duration) *ReviewItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var best *ReviewItem
+	for _, it := range s.items {
+		if it.Status != ReviewPending || it.processing {
+			continue
+		}
+		if it.UploaderID != uploaderID || it.KBID != kbID || it.Method != method || it.Path != path {
+			continue
+		}
+		if time.Since(it.CreatedAt) > window {
+			continue
+		}
+		if best == nil || it.CreatedAt.Before(best.CreatedAt) {
+			best = it
+		}
+	}
+	return best
+}
+
+// BatchMembers returns every item carrying the given batch id, oldest first.
+// Includes the root itself.
+func (s *ReviewStore) BatchMembers(batchID string) []*ReviewItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	members := make([]*ReviewItem, 0, 4)
+	for _, it := range s.items {
+		if it.BatchID == batchID {
+			members = append(members, it)
+		}
+	}
+	sort.Slice(members, func(i, j int) bool {
+		return members[i].CreatedAt.Before(members[j].CreatedAt)
+	})
+	return members
 }
 
 // Release returns a claimed item to pending after a retryable replay failure,

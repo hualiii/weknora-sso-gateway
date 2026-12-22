@@ -132,10 +132,19 @@ function load() {
       var canAct = it.status === 'pending';
       var dl = it.body_size > 0 && it.status === 'pending'
         ? ' · <a class="dl" href="/sso/review/api/items/' + esc(it.id) + '/file" target="_blank">查看原文件</a>' : '';
+      var files = '';
+      if (it.batch_count > 1) {
+        var names = (it.batch_titles || []).slice(0, 8).map(esc).join('、');
+        var more = (it.batch_titles || []).length > 8 ? ' 等' : '';
+        files = '<div class="meta">📁 文件夹上传 · 共 ' + it.batch_count + ' 个文件（一次审批整批处理）：'
+          + names + more + '</div>';
+      }
       return '<div class="card">'
         + '<div class="top"><span class="title">' + esc(it.title || '(未命名)') + '</span>'
+        + (it.batch_count > 1 ? '<span class="badge pending">📁 等 ' + it.batch_count + ' 个文件</span>' : '')
         + '<span class="badge ' + esc(it.status) + '">' + esc(it.status) + '</span>'
         + '<span class="meta">' + esc(it.kb_name || it.kb_id) + (it.kb_type ? ' · ' + esc(it.kb_type) : '') + ' · ' + fmtSize(it.body_size) + dl + '</span></div>'
+        + files
         + '<div class="meta">上传者：' + esc(it.uploader_name || it.uploader_email) + ' · ' + esc(it.created_at)
         + (it.reviewer_name || it.reviewer_email ? ' · 审核人：' + esc(it.reviewer_name || it.reviewer_email) : ' · 审核人：管理员')
         + '</div>'
@@ -202,8 +211,22 @@ func (g *Gateway) handleReviewItems(w http.ResponseWriter, r *http.Request) {
 		if item.UploaderEmail != "" && item.UploaderEmail == email {
 			mine = append(mine, item)
 		}
+		// Folder-upload siblings are represented by their root row (one
+		// approval for the whole folder); they still appear in the
+		// uploader's own submission history above.
+		if item.BatchID != "" && item.BatchID != item.ID {
+			continue
+		}
 		canSee := isAdmin || !item.HasReviewer() || item.IsReviewer(email)
 		if canSee {
+			if item.BatchID != "" {
+				members := g.review.BatchMembers(item.BatchID)
+				item.BatchCount = len(members)
+				item.BatchTitles = make([]string, 0, len(members))
+				for _, m := range members {
+					item.BatchTitles = append(item.BatchTitles, m.Title)
+				}
+			}
 			items = append(items, item)
 			if item.Status == reviewstore.ReviewPending && g.canDecide(sess, item) {
 				pendingForMe++

@@ -775,6 +775,169 @@ func TestReviewersFallbackToAdmins(t *testing.T) {
 	}
 }
 
+// holdFile submits a multipart file upload (the folder-upload shape).
+func holdFile(t *testing.T, g *Gateway, filename, content string) *httptest.ResponseRecorder {
+	t.Helper()
+	body := "--BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n" +
+		"Content-Type: text/plain\r\n\r\n" + content + "\r\n--BOUNDARY--\r\n"
+	return hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/file",
+		body, "multipart/form-data; boundary=BOUNDARY")
+}
+
+// A folder upload lands as a burst of file POSTs; they must join one batch
+// and ONE approve on the root ingests every member — not one approval per
+// file.
+func TestFolderUploadBatchesIntoOneApproval(t *testing.T) {
+	g, reviews, up := newReviewGateway(t)
+
+	for _, name := range []string{"a.md", "b.md", "c.md"} {
+		if rec := holdFile(t, g, name, "content of "+name); rec.Code != http.StatusOK {
+			t.Fatalf("hold %s failed: %d", name, rec.Code)
+		}
+	}
+	items := reviews.List(reviewstore.ReviewPending) // newest first
+	if len(items) != 3 {
+		t.Fatalf("pending items = %d, want 3", len(items))
+	}
+	root := items[len(items)-1] // the first held file roots the batch
+	if root.BatchID != root.ID {
+		t.Errorf("root BatchID = %q, want its own id %q", root.BatchID, root.ID)
+	}
+	if len(reviews.BatchMembers(root.BatchID)) != 3 {
+		t.Errorf("batch members = %d, want 3", len(reviews.BatchMembers(root.BatchID)))
+	}
+	for _, it := range items[:len(items)-1] {
+		if it.BatchID != root.ID {
+			t.Errorf("sibling %s BatchID = %q, want %q", it.Title, it.BatchID, root.ID)
+		}
+	}
+
+	// The console list collapses the batch into the root row and carries
+	// the file inventory so the reviewer sees it is a folder. Production
+	// routes the handler through withSession; mirror that here.
+	console := httptest.NewRecorder()
+	consoleReq := httptest.NewRequest("GET", "/sso/review/api/items", nil)
+	consoleReq.AddCookie(newTestSession(t, g, "boss@corp.com"))
+	g.withSession(g.handleReviewItems)(console, consoleReq)
+	var list struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []struct {
+				ID          string   `json:"id"`
+				BatchCount  int      `json:"batch_count"`
+				BatchTitles []string `json:"batch_titles"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(console.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode console list: %v", err)
+	}
+	if !list.Success || len(list.Data.Items) != 1 {
+		t.Fatalf("console rows = %d, want 1 (siblings collapsed into the root)", len(list.Data.Items))
+	}
+	row := list.Data.Items[0]
+	if row.ID != root.ID || row.BatchCount != 3 || len(row.BatchTitles) != 3 {
+		t.Errorf("root row = id %s count %d titles %v, want root/3/3 names", row.ID, row.BatchCount, row.BatchTitles)
+	}
+
+	cookie := newTestSession(t, g, "boss@corp.com")
+	httpReq := httptest.NewRequest("POST", "/sso/review/api/items/"+root.ID+"/approve", nil)
+	httpReq.AddCookie(cookie)
+	ok, msg := g.ApproveItem(g.sessionFrom(httpReq), root.ID)
+	if !ok {
+		t.Fatalf("approve failed: %s", msg)
+	}
+	if !strings.Contains(msg, "3") {
+		t.Errorf("message should mention the batch size: %s", msg)
+	}
+	for _, it := range items {
+		if got := reviews.Get(it.ID); got.Status != reviewstore.ReviewApproved {
+			t.Errorf("%s status = %s, want approved (whole batch)", it.Title, got.Status)
+		}
+		if _, err := os.Stat(it.BodyFile); !os.IsNotExist(err) {
+			t.Errorf("%s spool must be deleted after approval", it.Title)
+		}
+	}
+
+	// Every member was replayed upstream.
+	ingestions := 0
+	for _, seen := range up.seen {
+		if strings.HasSuffix(seen.Path, "/knowledge/file") {
+			ingestions++
+		}
+	}
+	if ingestions != 3 {
+		t.Errorf("upstream ingestions = %d, want 3", ingestions)
+	}
+}
+
+// Rejecting a batch applies to every member with the same reason.
+func TestFolderUploadBatchReject(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+
+	for _, name := range []string{"x.md", "y.md"} {
+		if rec := holdFile(t, g, name, "data "+name); rec.Code != http.StatusOK {
+			t.Fatalf("hold %s failed: %d", name, rec.Code)
+		}
+	}
+	items := reviews.List(reviewstore.ReviewPending) // newest first
+	if len(items) != 2 {
+		t.Fatalf("pending items = %d, want 2", len(items))
+	}
+
+	// Deciding a SIBLING (not the root) must still cover the whole batch:
+	// any member's decision is the folder's decision.
+	cookie := newTestSession(t, g, "boss@corp.com")
+	httpReq := httptest.NewRequest("POST", "/sso/review/api/items/"+items[0].ID+"/reject", nil)
+	httpReq.AddCookie(cookie)
+	if ok, msg := g.RejectItem(g.sessionFrom(httpReq), items[0].ID, "内容不合规"); !ok || msg != "" {
+		t.Fatalf("reject failed: %q", msg)
+	}
+	for _, it := range items {
+		got := reviews.Get(it.ID)
+		if got.Status != reviewstore.ReviewRejected || got.LastError != "内容不合规" {
+			t.Errorf("%s status=%s err=%q, want rejected/内容不合规", it.Title, got.Status, got.LastError)
+		}
+	}
+}
+
+// Files held outside the batch window stay standalone: a second folder later
+// in the day is its own approval, not a sibling of the morning's.
+func TestFolderUploadWindowExpiry(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+
+	if rec := holdFile(t, g, "first.md", "one"); rec.Code != http.StatusOK {
+		t.Fatalf("hold failed: %d", rec.Code)
+	}
+	old := batchWindow
+	batchWindow = 0 // any positive age now falls outside the window
+	t.Cleanup(func() { batchWindow = old })
+
+	if rec := holdFile(t, g, "second.md", "two"); rec.Code != http.StatusOK {
+		t.Fatalf("hold failed: %d", rec.Code)
+	}
+	items := reviews.List(reviewstore.ReviewPending)
+	if len(items) != 2 {
+		t.Fatalf("pending items = %d, want 2", len(items))
+	}
+	for _, it := range items {
+		if it.BatchID != "" {
+			t.Errorf("%s should be standalone, got batch %q", it.Title, it.BatchID)
+		}
+	}
+
+	// Approving one must not touch the other.
+	cookie := newTestSession(t, g, "boss@corp.com")
+	httpReq := httptest.NewRequest("POST", "/sso/review/api/items/"+items[0].ID+"/approve", nil)
+	httpReq.AddCookie(cookie)
+	if ok, msg := g.ApproveItem(g.sessionFrom(httpReq), items[0].ID); !ok {
+		t.Fatalf("approve failed: %s", msg)
+	}
+	if got := reviews.Get(items[1].ID); got.Status != reviewstore.ReviewPending {
+		t.Errorf("standalone sibling status = %s, want pending", got.Status)
+	}
+}
+
 // Reject deletes the spool; non-reviewers cannot decide.
 func TestRejectAndPermissions(t *testing.T) {
 	g, reviews, _ := newReviewGateway(t)
