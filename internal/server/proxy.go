@@ -13,9 +13,12 @@ import (
 
 // hideLoginCSS strips the password form so only the DingTalk button remains.
 // Selectors target the rendered TDesign classes, not the Vue components.
+// 作用域必须限定在 .login-layout（仅 Login.vue 使用）：网关把 CSS 注入 SPA 的
+// index.html，对所有路由生效；不加作用域会把全应用所有 TDesign 表单
+// （如"创建空间"弹窗的名称输入框）一起隐藏，表单校验空值后静默失败。
 const hideLoginCSS = `<style id="sso-gateway-inject">
-.t-form__item, .submit-button, .register-cta, .oidc-divider { display: none !important; }
-.oidc-button { margin-top: 4px; }
+.login-layout .t-form__item, .login-layout .submit-button, .login-layout .register-cta, .login-layout .oidc-divider { display: none !important; }
+.login-layout .oidc-button { margin-top: 4px; }
 </style>`
 
 // oidcOriginHook rewrites the authorization_url inside the /auth/oidc/url
@@ -119,6 +122,13 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 			// upstream response in clear text. Static assets keep gzip.
 			if isHTMLNavigation(r) {
 				req.Header.Del("Accept-Encoding")
+				// The gateway mutates HTML bodies (login-form CSS, origin
+				// hook, review assets), so upstream validators must never
+				// short-circuit the fetch: nginx would answer 304 against
+				// the unchanged file and the browser would keep serving its
+				// cached copy — with the PREVIOUS injection baked in.
+				req.Header.Del("If-None-Match")
+				req.Header.Del("If-Modified-Since")
 			}
 		},
 		// WeKnora builds absolute redirects from its FRONTEND_BASE_URL; make
@@ -135,11 +145,17 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			// Injected page assets (review menu, login tweaks) must never be
 			// stuck behind a cached HTML snapshot: force browsers to
-			// revalidate the document on every navigation.
+			// revalidate the document on every navigation. The validators go
+			// too — they describe the upstream FILE, not the mutated body we
+			// serve, so honoring them would let a 304 resurrect a stale
+			// injection. With no validators, "no-cache" degenerates into a
+			// plain full fetch, which is exactly what we want.
 			if isHTMLNavigation(r) {
 				resp.Header.Set("Cache-Control", "no-cache")
 				resp.Header.Set("Pragma", "no-cache")
 				resp.Header.Del("Expires")
+				resp.Header.Del("Etag")
+				resp.Header.Del("Last-Modified")
 			}
 			return nil
 		},
