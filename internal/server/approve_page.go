@@ -225,7 +225,7 @@ func (g *Gateway) writeApproveStateForItem(w http.ResponseWriter, item *reviewst
 		}
 		writeApproveState(w, "bad", msg, "上传者已收到通知。")
 	case reviewstore.ReviewExpired:
-		writeApproveState(w, "warn", "该文档已过期", "等待审批超时（上传者登录凭证失效），需上传者重新提交。")
+		writeApproveState(w, "warn", "该文档已过期", "所有可用登录凭证均已失效且无法续期，需重新登录后重新提交。")
 	default:
 		writeApproveState(w, "warn", "条目仍在待审批", "尚未做出决定，请返回处理。")
 	}

@@ -186,7 +186,14 @@ func (g *Gateway) interceptReview(w http.ResponseWriter, r *http.Request) bool {
 		Query:          r.URL.RawQuery,
 		ContentType:    r.Header.Get("Content-Type"),
 		AuthHeader:     auth,
-		TenantID:       firstNonEmpty(r.Header.Get("X-Tenant-ID"), kb.TenantID),
+		// Replay must mirror the original request. The SPA never sends
+		// X-Tenant-ID — it relies on the JWT tenant claim plus WeKnora's
+		// shared-KB grant path (kb_shares). Falling back to kb.TenantID
+		// here would fabricate a workspace switch the browser never made:
+		// WeKnora's resolveTargetTenant then demands an active membership
+		// row in the KB's workspace and 403s shared-space uploaders, whose
+		// access is an organization-level share rather than a membership.
+		TenantID:       strings.TrimSpace(r.Header.Get("X-Tenant-ID")),
 		BodyFile:       bodyFile,
 		BodySize:       bodySize,
 		Title:          title,
@@ -551,12 +558,47 @@ func (g *Gateway) fetchKB(ctx context.Context, auth, tenantID, kbID string) kbIn
 // resolveReviewers maps the space (tenant) owners to emails the gateway can
 // match against its session cookies (WeKnora emails are exactly the
 // identities this gateway issued). A space may have several owners — all of
-// them may decide. Falls back to empty when owners cannot be found among
-// tenant members, in which case only REVIEW_ADMINS may decide.
+// them may decide.
+//
+// The lookup runs under the uploader's credentials first, but a shared-space
+// uploader has no membership row in the KB's workspace and WeKnora 403s
+// their tenant member list. When that happens the lookup retries under every
+// other captured identity (freshest first — the space owner uses WeKnora
+// through this gateway, so a live token for them is on file). If owners
+// still cannot be resolved, REVIEW_ADMINS become the reviewers so the
+// DingTalk approval card always goes out (admins may decide anyway).
 func (g *Gateway) resolveReviewers(ctx context.Context, auth string, kb kbInfo) ([]string, []string) {
 	if kb.TenantID == "" {
-		return nil, nil
+		return g.adminReviewers()
 	}
+	if emails, names := g.lookupSpaceOwners(ctx, auth, kb.TenantID); len(emails) > 0 {
+		return emails, names
+	}
+	if g.creds != nil {
+		for _, t := range g.creds.Snapshot() {
+			if emails, names := g.lookupSpaceOwners(ctx, "Bearer "+t.Access, kb.TenantID); len(emails) > 0 {
+				log.Printf("review: resolved tenant %s owners via a captured credential", kb.TenantID)
+				return emails, names
+			}
+		}
+	}
+	log.Printf("review: no owner resolvable for tenant %s, reviewers fall back to admins", kb.TenantID)
+	return g.adminReviewers()
+}
+
+// adminReviewers renders REVIEW_ADMINS as the reviewer list.
+func (g *Gateway) adminReviewers() ([]string, []string) {
+	emails := make([]string, 0, len(g.cfg.ReviewAdmins))
+	for _, a := range g.cfg.ReviewAdmins {
+		if a = strings.ToLower(strings.TrimSpace(a)); a != "" {
+			emails = append(emails, a)
+		}
+	}
+	return emails, nil
+}
+
+// lookupSpaceOwners walks the tenant member pages collecting every owner.
+func (g *Gateway) lookupSpaceOwners(ctx context.Context, auth, tenantID string) ([]string, []string) {
 	var out struct {
 		Success bool `json:"success"`
 		Data    struct {
@@ -570,14 +612,14 @@ func (g *Gateway) resolveReviewers(ctx context.Context, auth string, kb kbInfo) 
 	}
 	var emails, names []string
 	// Members are paginated; walk pages collecting every owner. The tenant
-	// header is mandatory here: the KB lives in kb.TenantID and the
-	// uploader's JWT claim may point at a different workspace they are
-	// browsing, which would make WeKnora reject the cross-workspace read.
+	// header is mandatory here: the KB lives in tenantID and the caller's
+	// JWT claim may point at a different workspace, which would make WeKnora
+	// reject the cross-workspace read.
 	const pageSize = 100
 	for page := 1; page <= 20; page++ {
-		url := fmt.Sprintf("/api/v1/tenants/%s/members?page=%d&page_size=%d", kb.TenantID, page, pageSize)
-		if status, ok := g.upstreamGet(ctx, auth, kb.TenantID, url, &out); !ok || status != http.StatusOK {
-			log.Printf("review: members lookup tenant=%s failed (status %d), reviewers fall back to admins", kb.TenantID, status)
+		url := fmt.Sprintf("/api/v1/tenants/%s/members?page=%d&page_size=%d", tenantID, page, pageSize)
+		if status, ok := g.upstreamGet(ctx, auth, tenantID, url, &out); !ok || status != http.StatusOK {
+			log.Printf("review: members lookup tenant=%s failed (status %d)", tenantID, status)
 			return nil, nil
 		}
 		for _, m := range out.Data.Members {
@@ -594,9 +636,6 @@ func (g *Gateway) resolveReviewers(ctx context.Context, auth string, kb kbInfo) 
 		if len(out.Data.Members) < pageSize {
 			break
 		}
-	}
-	if len(emails) == 0 {
-		log.Printf("review: no owner found among tenant %s members, reviewers fall back to admins", kb.TenantID)
 	}
 	return emails, names
 }
@@ -677,9 +716,10 @@ func (g *Gateway) canDecide(sess *auth.SessionClaims, item *reviewstore.ReviewIt
 	return false
 }
 
-// ApproveItem replays the held request against the upstream with the
-// uploader's captured credentials. On success the upload enters WeKnora
-// exactly as it would have without the gateway in the middle.
+// ApproveItem replays the held request against the upstream. Ingestion walks
+// a credential chain (uploader as captured, then the approver — see
+// credentialChain), so approval no longer fails just because the uploader's
+// login token has since expired.
 func (g *Gateway) ApproveItem(sess *auth.SessionClaims, id string) (bool, string) {
 	item := g.review.Get(id)
 	if item == nil {
@@ -703,28 +743,95 @@ func (g *Gateway) RejectItem(sess *auth.SessionClaims, id, reason string) (bool,
 	return g.decideReject(id, reason, "web:"+sess.Email)
 }
 
+// decisionCredential pairs an identity with a ready Authorization header.
+type decisionCredential struct {
+	email string // whose token this is (for refresh at replay time)
+	auth  string
+}
+
+// credentialChain lists the identities that may ingest this item, in try
+// order. First the uploader exactly as captured at submit time — when
+// approval happens quickly (the normal case) their token is alive and the
+// knowledge record keeps the real uploader. Then the approver: they are a
+// space owner acting on a document they have just decided to accept, and on
+// the web channel they are logged into WeKnora at that very moment, so their
+// captured token is almost always valid. This entry is what removes the
+// "上传者登录凭证已过期" class of failures — ingestion no longer depends on
+// the uploader still having a live session hours or days later.
+func (g *Gateway) credentialChain(item *reviewstore.ReviewItem, approver string) []decisionCredential {
+	var out []decisionCredential
+	if item.AuthHeader != "" {
+		out = append(out, decisionCredential{email: item.UploaderEmail, auth: item.AuthHeader})
+	}
+	if approver != "" && !strings.EqualFold(approver, item.UploaderEmail) && g.creds != nil {
+		if t := g.creds.LookupByEmail(approver); t != nil && t.Access != "" {
+			out = append(out, decisionCredential{email: approver, auth: "Bearer " + t.Access})
+		}
+	}
+	return out
+}
+
+// actorEmail extracts the human email from a decision actor tag
+// ("web:a@b.c" / "dingtalk:a@b.c"). Tagless legacy actors yield "".
+func actorEmail(actor string) string {
+	if i := strings.Index(actor, ":"); i >= 0 {
+		return strings.TrimSpace(actor[i+1:])
+	}
+	return ""
+}
+
+// replayWithCredentials runs one replay attempt for a single identity: on a
+// 401 it mints a fresh access token from that identity's stored refresh
+// token (when refresh is enabled) and retries once. item.AuthHeader is kept
+// in sync so the persisted item and audit trail reflect what was used.
+func (g *Gateway) replayWithCredentials(item *reviewstore.ReviewItem, cred decisionCredential) (bool, error) {
+	item.AuthHeader = cred.auth
+	g.review.SetAuthHeader(item.ID, cred.auth)
+	ok, replayErr := g.replay(item)
+	if ok || !isAuthError(replayErr) || !g.cfg.ReviewReplayRefresh || cred.email == "" {
+		return ok, replayErr
+	}
+	if auth, refreshed := g.refreshTokenFor(cred.email); refreshed {
+		item.AuthHeader = auth
+		g.review.SetAuthHeader(item.ID, auth)
+		log.Printf("review: refreshed %s token, retrying replay of %s", cred.email, item.ID)
+		return g.replay(item)
+	}
+	return ok, replayErr
+}
+
 // decideApprove is the shared decision core: web dialog and the DingTalk
 // one-tap page both land here. The Claim latch keeps the two channels
 // race-free — whichever acts first wins, the other sees the final state.
+//
+// Ingestion walks the credential chain (uploader, then approver): a 401
+// (dead token that cannot be refreshed) advances to the next identity, and
+// so does a 403 — the approver owns the space even when the uploader has
+// since lost access. Any other upstream error stops the walk: it is not
+// credential-shaped and a plain retry may fix it.
 func (g *Gateway) decideApprove(id, actor string) (bool, string) {
 	item := g.review.Claim(id)
 	if item == nil {
 		return false, "条目不存在或已处理"
 	}
 
-	ok, replayErr := g.replay(item)
-
-	// The uploader's WeKnora access token lives only 24h. When the replay
-	// hits 401/403, exchange the stored refresh token for a fresh access
-	// token and retry once — this removes the 24h approval deadline for
-	// users who signed in through this gateway.
-	if !ok && isAuthError(replayErr) && g.cfg.ReviewReplayRefresh {
-		if auth, refreshed := g.refreshUploaderToken(item.UploaderEmail); refreshed {
-			item.AuthHeader = auth
-			g.review.SetAuthHeader(id, auth)
-			log.Printf("review: refreshed uploader token for %s, retrying replay of %s", item.UploaderEmail, id)
-			ok, replayErr = g.replay(item)
+	var ok bool
+	var replayErr error
+	for _, cred := range g.credentialChain(item, actorEmail(actor)) {
+		ok, replayErr = g.replayWithCredentials(item, cred)
+		if ok || (!isAuthError(replayErr) && !isPermissionError(replayErr)) {
+			break
 		}
+	}
+
+	// 403 can also stem from the X-Tenant-ID header older builds fabricated
+	// for shared-space uploads (see the TenantID capture comment); drop the
+	// header and retry with the current credentials before concluding.
+	if !ok && isPermissionError(replayErr) && item.TenantID != "" {
+		item.TenantID = ""
+		g.review.SetTenantID(id, "")
+		log.Printf("review: retrying %s without X-Tenant-ID (upstream 403)", id)
+		ok, replayErr = g.replay(item)
 	}
 
 	if ok {
@@ -737,15 +844,29 @@ func (g *Gateway) decideApprove(id, actor string) (bool, string) {
 
 	if isAuthError(replayErr) {
 		item.DecidedBy = actor
-		g.review.Finish(id, reviewstore.ReviewExpired, "上传者登录凭证已过期")
+		g.review.Finish(id, reviewstore.ReviewExpired, "可用登录凭证均已失效")
 		expired := fmt.Sprintf(
-			"### ⚠️ 审批超时\n\n**%s** 因长时间未完成审核已过期（登录凭证失效）\n\n"+
-				"**知识库**：%s\n\n---\n\n<font color=#999999>请重新上传</font>",
+			"### ⚠️ 审批超时\n\n**%s** 未完成入库：上传者与审批人的登录凭证均已失效且无法续期\n\n"+
+				"**知识库**：%s\n\n---\n\n<font color=#999999>请重新登录 WeKnora 后重新上传，或联系管理员</font>",
 			displayTitle(item), kbLabel(item))
 		g.notifyUploaderAsync(item, "审批超时提醒", expired)
-		return false, "上传者的登录凭证已过期且无法续期，无法入库；已通知其重新上传"
+		return false, "上传者与审批人的登录凭证均已失效且无法续期，无法入库；请重新登录后重新上传"
 	}
 
+	// Permission denial: no identity on the chain may write into the target
+	// workspace (uploader removed from the space / share revoked, KB
+	// unshared). Credentials are fine — refreshing cannot help, and telling
+	// anyone "凭证已过期" would be wrong. Release the item back to pending
+	// so it can be approved once access is restored, and say what happened.
+	if isPermissionError(replayErr) {
+		g.review.Release(id, "无目标空间写入权限（上游 403）")
+		log.Printf("review: permission denied on replay of %s (uploader=%s kb=%s)", id, item.UploaderEmail, item.KBID)
+		return false, "入库失败：可用身份均无该知识库所在空间的写入权限（上传者可能已被移出空间或共享被收回），无法入库；权限恢复后可重试"
+	}
+
+	if replayErr == nil {
+		replayErr = fmt.Errorf("无可用凭证执行入库")
+	}
 	g.review.Release(id, replayErr.Error())
 	return false, "入库失败：" + replayErr.Error() + "，可重试"
 }
@@ -804,14 +925,21 @@ func (g *Gateway) replay(item *reviewstore.ReviewItem) (bool, error) {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return true, nil
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	if resp.StatusCode == http.StatusUnauthorized {
 		return false, fmt.Errorf("replay auth error: status %d", resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return false, fmt.Errorf("replay permission error: status %d", resp.StatusCode)
 	}
 	return false, fmt.Errorf("upstream status %d", resp.StatusCode)
 }
 
 func isAuthError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "replay auth error")
+}
+
+func isPermissionError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "replay permission error")
 }
 
 // notifyResultAsync sends the uploader the decision receipt: approved and

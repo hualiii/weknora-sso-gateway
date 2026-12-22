@@ -158,9 +158,11 @@ func drainBody(resp *http.Response) ([]byte, bool) {
 
 // ---- refresh at replay time ----
 
-// refreshUploaderToken exchanges the uploader's stored refresh token for a
-// fresh access token pair. Returns the Authorization header value to use.
-func (g *Gateway) refreshUploaderToken(email string) (string, bool) {
+// refreshTokenFor exchanges a user's stored refresh token for a fresh access
+// token pair. Used at replay time for any identity on the decision
+// credential chain (uploader first, then approver). Returns the
+// Authorization header value to use.
+func (g *Gateway) refreshTokenFor(email string) (string, bool) {
 	if g.creds == nil {
 		return "", false
 	}

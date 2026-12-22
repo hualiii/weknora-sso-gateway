@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -117,6 +118,27 @@ func (s *CredStore) LookupByEmail(email string) *TokenPair {
 	}
 	c := *t
 	return &c
+}
+
+// Snapshot returns copies of every captured token pair with an access token,
+// freshest first. Used to retry a metadata lookup under another captured
+// identity when the original caller's credentials cannot read it (shared
+// space uploaders have no membership row in the KB's workspace, so WeKnora
+// 403s their tenant member list).
+func (s *CredStore) Snapshot() []TokenPair {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pairs := make([]TokenPair, 0, len(s.byEmail))
+	for _, t := range s.byEmail {
+		if t == nil || t.Access == "" {
+			continue
+		}
+		pairs = append(pairs, *t)
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		return pairs[i].UpdatedAt.After(pairs[j].UpdatedAt)
+	})
+	return pairs
 }
 
 // Client exposes the HTTP client used for upstream refresh calls (30s

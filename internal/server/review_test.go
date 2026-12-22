@@ -400,8 +400,8 @@ func TestApproveWithDeadTokenExpires(t *testing.T) {
 	if ok {
 		t.Fatal("approve must fail when upstream says 401")
 	}
-	if !strings.Contains(msg, "过期") {
-		t.Errorf("message should mention expiry: %s", msg)
+	if !strings.Contains(msg, "失效") {
+		t.Errorf("message should mention credential expiry: %s", msg)
 	}
 	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewExpired {
 		t.Errorf("status = %s, want expired", got.Status)
@@ -456,6 +456,323 @@ func TestReplayFailureKeepsPending(t *testing.T) {
 		t.Fatalf("retry failed: %s", msg)
 	}
 	_ = up
+}
+
+// holdSharedSpace submits an ingestion request the way the SPA sends it from
+// a shared space: no X-Tenant-ID header at all (WeKnora resolves the tenant
+// from the JWT claim and authorizes the KB through its share grant).
+func holdSharedSpace(t *testing.T, g *Gateway, method, path, body, contentType string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer weknora-jwt")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	rec := httptest.NewRecorder()
+	g.interceptReview(rec, req)
+	return rec
+}
+
+// Regression: a shared-space upload (no X-Tenant-ID from the browser) must be
+// replayed without the header too. Fabricating one from kb.TenantID forces
+// WeKnora's workspace-switch check, which demands a membership row the shared
+// space uploader does not have — the 403 behind the bogus "上传者登录凭证已
+// 过期" reports.
+func TestSharedSpaceHoldReplaysWithoutTenantHeader(t *testing.T) {
+	g, reviews, up := newReviewGateway(t)
+
+	rec := holdSharedSpace(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
+		`{"url":"https://example.com/shared.pdf"}`, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("shared-space upload must be held, got %d", rec.Code)
+	}
+	item := reviews.List(reviewstore.ReviewPending)[0]
+	if item.TenantID != "" {
+		t.Fatalf("held item must not fabricate a tenant header, got %q", item.TenantID)
+	}
+
+	cookie := newTestSession(t, g, "boss@corp.com")
+	httpReq := httptest.NewRequest("POST", "/sso/review/api/items/"+item.ID+"/approve", nil)
+	httpReq.AddCookie(cookie)
+	if ok, msg := g.ApproveItem(g.sessionFrom(httpReq), item.ID); !ok {
+		t.Fatalf("approve failed: %s", msg)
+	}
+
+	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewApproved {
+		t.Errorf("status = %s, want approved", got.Status)
+	}
+	replay := up.last()
+	if replay.Header.Get("X-Tenant-ID") != "" {
+		t.Errorf("replay must not invent X-Tenant-ID, got %q", replay.Header.Get("X-Tenant-ID"))
+	}
+	if replay.Header.Get("Authorization") != "Bearer weknora-jwt" {
+		t.Errorf("replay credentials missing: %v", replay.Header.Get("Authorization"))
+	}
+}
+
+// Regression: an item held by an older build carries an X-Tenant-ID the
+// browser never sent. When WeKnora 403s the workspace switch, the gateway
+// must drop the header and retry — taking the shared-KB grant path the
+// uploader's own browser would use — instead of marking the item expired.
+func TestApproveForbiddenRetriesWithoutTenantHeader(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+
+	rec := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
+		`{"url":"https://example.com/legacy.pdf"}`, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload must be held, got %d", rec.Code)
+	}
+	item := reviews.List(reviewstore.ReviewPending)[0]
+
+	// Stub upstream: the ingestion endpoint 403s exactly when the replay
+	// forces an X-Tenant-ID workspace switch — the production behavior for
+	// an uploader without a membership row. Everything else answers 200.
+	var hitsMu sync.Mutex
+	var ingestionHits []http.Header
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/knowledge/") {
+			hitsMu.Lock()
+			ingestionHits = append(ingestionHits, r.Header.Clone())
+			hitsMu.Unlock()
+			if r.Header.Get("X-Tenant-ID") != "" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{"id": "k-1"}})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{}})
+	}))
+	defer stub.Close()
+	g.cfg.Upstream = stub.URL
+
+	cookie := newTestSession(t, g, "boss@corp.com")
+	httpReq := httptest.NewRequest("POST", "/sso/review/api/items/"+item.ID+"/approve", nil)
+	httpReq.AddCookie(cookie)
+	if ok, msg := g.ApproveItem(g.sessionFrom(httpReq), item.ID); !ok {
+		t.Fatalf("approve should succeed after dropping the fabricated header: %s", msg)
+	}
+	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewApproved {
+		t.Errorf("status = %s, want approved", got.Status)
+	}
+	hitsMu.Lock()
+	defer hitsMu.Unlock()
+	if len(ingestionHits) != 2 {
+		t.Fatalf("ingestion hits = %d, want 2 (with header, then without)", len(ingestionHits))
+	}
+	if ingestionHits[0].Get("X-Tenant-ID") == "" || ingestionHits[1].Get("X-Tenant-ID") != "" {
+		t.Errorf("retry sequence wrong: first=%q second=%q",
+			ingestionHits[0].Get("X-Tenant-ID"), ingestionHits[1].Get("X-Tenant-ID"))
+	}
+}
+
+// Regression: a genuine permission denial (share revoked, uploader removed
+// from the space) must NOT be reported as expired credentials. The item
+// stays pending — approvable once access is restored — and the reviewer sees
+// the real cause.
+func TestApproveForbiddenKeepsPendingWithPermissionError(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+
+	rec := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
+		`{"url":"https://example.com/x.pdf"}`, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload must be held, got %d", rec.Code)
+	}
+	item := reviews.List(reviewstore.ReviewPending)[0]
+
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/knowledge/") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{}})
+	}))
+	defer stub.Close()
+	g.cfg.Upstream = stub.URL
+
+	cookie := newTestSession(t, g, "boss@corp.com")
+	httpReq := httptest.NewRequest("POST", "/sso/review/api/items/"+item.ID+"/approve", nil)
+	httpReq.AddCookie(cookie)
+	ok, msg := g.ApproveItem(g.sessionFrom(httpReq), item.ID)
+	if ok {
+		t.Fatal("approve must fail when upstream denies permission")
+	}
+	if strings.Contains(msg, "过期") || strings.Contains(msg, "凭证") {
+		t.Errorf("permission failure must not be reported as credential expiry: %s", msg)
+	}
+	if !strings.Contains(msg, "权限") {
+		t.Errorf("message should name the permission problem: %s", msg)
+	}
+	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewPending {
+		t.Errorf("status = %s, want pending (retryable once access is restored)", got.Status)
+	}
+	if got := reviews.Get(item.ID); got.LastError == "" {
+		t.Errorf("last error must be recorded")
+	}
+	if _, err := os.Stat(item.BodyFile); err != nil {
+		t.Errorf("spool must be kept for retry, err=%v", err)
+	}
+}
+
+// Regression for the credential-chain redesign: the uploader's token has
+// died and cannot be refreshed, but the approver is logged into WeKnora
+// right now. Ingestion must fall back to the approver's credentials and
+// succeed instead of reporting "上传者登录凭证已过期".
+func TestApproveFallsBackToApproverCredentials(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+
+	creds, err := creds.NewCredStore(t.TempDir(), g.cfg.Upstream)
+	if err != nil {
+		t.Fatalf("NewCredStore: %v", err)
+	}
+	g.creds = creds
+	// The approver (space owner bob) is actively using WeKnora through the
+	// gateway, so the store holds a live token for them.
+	creds.Observe("bob@corp.com", "approver-live-token", "approver-refresh")
+
+	rec := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
+		`{"url":"https://example.com/late.pdf"}`, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload must be held, got %d", rec.Code)
+	}
+	item := reviews.List(reviewstore.ReviewPending)[0]
+
+	// Stub upstream: only the uploader's captured bearer is dead (401, and
+	// nothing to refresh); any other identity ingests fine.
+	var hitsMu sync.Mutex
+	var authUsed []string
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/knowledge/") {
+			hitsMu.Lock()
+			authUsed = append(authUsed, r.Header.Get("Authorization"))
+			hitsMu.Unlock()
+			if r.Header.Get("Authorization") == "Bearer weknora-jwt" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{"id": "k-2"}})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{}})
+	}))
+	defer stub.Close()
+	g.cfg.Upstream = stub.URL
+
+	cookie := newTestSession(t, g, "bob@corp.com")
+	httpReq := httptest.NewRequest("POST", "/sso/review/api/items/"+item.ID+"/approve", nil)
+	httpReq.AddCookie(cookie)
+	if ok, msg := g.ApproveItem(g.sessionFrom(httpReq), item.ID); !ok {
+		t.Fatalf("approve must succeed on approver credentials: %s", msg)
+	}
+	if got := reviews.Get(item.ID); got.Status != reviewstore.ReviewApproved {
+		t.Errorf("status = %s, want approved", got.Status)
+	}
+	hitsMu.Lock()
+	defer hitsMu.Unlock()
+	if len(authUsed) != 2 {
+		t.Fatalf("ingestion attempts = %d, want 2 (uploader then approver)", len(authUsed))
+	}
+	if authUsed[0] != "Bearer weknora-jwt" || authUsed[1] != "Bearer approver-live-token" {
+		t.Errorf("credential chain wrong: %v", authUsed)
+	}
+}
+
+// Regression: a shared-space uploader has no membership in the KB's
+// workspace, so WeKnora 403s their tenant-member list and the space owners
+// could not be resolved — reviewers came out empty and the DingTalk approval
+// card was never pushed. The gateway must retry the lookup under another
+// captured credential (the space owner's own live token) before falling back.
+func TestReviewersResolvedViaCapturedCredential(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+
+	creds, err := creds.NewCredStore(t.TempDir(), "http://unused")
+	if err != nil {
+		t.Fatalf("NewCredStore: %v", err)
+	}
+	g.creds = creds
+	creds.Observe("bob@corp.com", "bob-live-token", "bob-refresh")
+
+	// The uploader's token cannot read the tenant member list (no
+	// membership in the KB's workspace); every other identity can.
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/auth/me":
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{
+				"id": "user-42", "email": "alice@corp.com", "username": "Alice",
+			}})
+		case r.URL.Path == "/api/v1/knowledge-bases/kb-1":
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{
+				"id": "kb-1", "name": "共享库", "type": "document",
+				"tenant_id": 7, "creator_id": "user-77",
+			}})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/tenants/7/members"):
+			if r.Header.Get("Authorization") == "Bearer weknora-jwt" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{
+				"members": []map[string]any{
+					{"user_id": "user-77", "email": "bob@corp.com", "username": "Bob", "role": "owner"},
+				},
+			}})
+		default:
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{}})
+		}
+	}))
+	defer stub.Close()
+	g.cfg.Upstream = stub.URL
+
+	rec := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
+		`{"url":"https://example.com/s.pdf"}`, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload must be held, got %d", rec.Code)
+	}
+	item := reviews.List(reviewstore.ReviewPending)[0]
+	if len(item.ReviewerEmails) == 0 {
+		t.Fatal("reviewers must be resolved via the captured credential, got none")
+	}
+	if item.ReviewerEmails[0] != "bob@corp.com" {
+		t.Errorf("reviewers = %v, want the space owner bob", item.ReviewerEmails)
+	}
+}
+
+// With no other captured identity able to read the member list, the admins
+// take over as reviewers so the approval card still goes out.
+func TestReviewersFallbackToAdmins(t *testing.T) {
+	g, reviews, _ := newReviewGateway(t)
+
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/auth/me":
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{
+				"id": "user-42", "email": "alice@corp.com", "username": "Alice",
+			}})
+		case r.URL.Path == "/api/v1/knowledge-bases/kb-1":
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{
+				"id": "kb-1", "name": "共享库", "type": "document",
+				"tenant_id": 7, "creator_id": "user-77",
+			}})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/tenants/7/members"):
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{}})
+		}
+	}))
+	defer stub.Close()
+	g.cfg.Upstream = stub.URL
+
+	rec := hold(t, g, "POST", "/api/v1/knowledge-bases/kb-1/knowledge/url",
+		`{"url":"https://example.com/s.pdf"}`, "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload must be held, got %d", rec.Code)
+	}
+	item := reviews.List(reviewstore.ReviewPending)[0]
+	if len(item.ReviewerEmails) != 1 || item.ReviewerEmails[0] != "boss@corp.com" {
+		t.Errorf("reviewers = %v, want REVIEW_ADMINS fallback [boss@corp.com]", item.ReviewerEmails)
+	}
+	if !item.IsReviewer("boss@corp.com") {
+		t.Error("admin must be allowed to decide on the fallback item")
+	}
 }
 
 // Reject deletes the spool; non-reviewers cannot decide.

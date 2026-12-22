@@ -315,6 +315,21 @@ func (s *ReviewStore) SetAuthHeader(id, auth string) {
 	_ = s.persistLocked(item)
 }
 
+// SetTenantID updates the replay tenant header of a held item. An empty value
+// clears it: the replay then carries no X-Tenant-ID and WeKnora resolves the
+// workspace from the JWT claim, which is what the original browser request
+// (which never sends the header) relies on.
+func (s *ReviewStore) SetTenantID(id, tenantID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item := s.items[id]
+	if item == nil {
+		return
+	}
+	item.TenantID = tenantID
+	_ = s.persistLocked(item)
+}
+
 // Release returns a claimed item to pending after a retryable replay failure,
 // keeping the spool so the reviewer can try again.
 func (s *ReviewStore) Release(id string, lastErr string) {
